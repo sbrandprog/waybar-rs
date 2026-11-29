@@ -293,8 +293,28 @@ Conventional commits (`feat(modules): ...`, `fix: ...`, `docs: ...`). Один �
   в своей process group (`process_group(0)` + `PR_SET_PDEATHSIG`); по `Drop` группа
   получает `SIGTERM`, через секунду — `SIGKILL`. `image-path`/`image-name` не
   реализованы.
-- **`idle_inhibitor`** — через Wayland idle-inhibit (своё соединение и инхибитор на
-  приватном `wl_surface`), не через logind.
+- **`idle_inhibitor`** — через Wayland idle-inhibit, не через logind. Инхибитор
+  вешается на **собственную layer-surface бара** (как в upstream Waybar), а не на
+  приватный `wl_surface`: с sway 1.11 `sway_idle_inhibit_v1_is_active` считает
+  инхибитор невидимым, если его поверхность — не замапленная layer-surface и не
+  видимый view (до 1.11 было наоборот, «нет view — значит видим»). Поверхность
+  берётся из GDK (`gdk4-wayland`, feature `wayland_crate`), протокольные объекты
+  создаются на соединении GDK через guest-backend (`Proxy::backend().upgrade()` +
+  `registry_queue_init`), поэтому свой `wl_display` не открывается. Соединение,
+  очередь и менеджер живут, пока жива поверхность бара; на `unmap`/`deactivate`
+  уничтожается только инхибитор, на `unrealize`/`destroy` менеджер отпускается
+  (он display-global, поэтому `destroy` для него безопасен), а прокси инхибитора
+  на потенциально мёртвой поверхности не трогаются — сервер убирает его вместе с
+  поверхностью. Создание отложено на 150 мс после `map`: sway проверяет
+  `mapped` в момент `create_inhibitor`, а layer-surface map не всегда порождает
+  транзакцию, которая заставила бы его перепроверить, — иначе инхибитор
+  кэшируется как неактивный. `STATUS` глобальный: клик/таймаут обновляет все
+  экземпляры (все бары) через thread-local реестр. Таймер (60 с) снимается в
+  `Drop`. Поскольку `gdk4-wayland` линкует `libwayland-client`, в
+  `app/src/main.rs` объявлен `#[link(name = "gtk4-layer-shell")]`: корневой крейт
+  линкуется раньше зависимостей, и gtk4-layer-shell инициализируется до
+  libwayland — иначе его symbol shim не перехватывает GTK и бар перестаёт быть
+  layer-surface.
 - **`network` через `nmrs`** (NetworkManager D-Bus), не netlink/nl80211: `{essid}`/
   `{ipaddr}`/`{cidr}`/`{ifname}`/`{icon}` — из NM; `{rxBitrate}`/`{txBitrate}` —
   максимальная скорость активной AP; `{gwaddr}` — `/proc/net/route`; bandwidth —
@@ -382,7 +402,7 @@ Conventional commits (`feat(modules): ...`, `fix: ...`, `docs: ...`). Один �
 | `tokio 1` | runtime, `process` для custom |
 | `zbus 5` | `power-profiles-daemon`, backlight |
 | `nmrs 3.5` | network через NetworkManager |
-| `wayland-client 0.31` + `wayland-protocols 0.32` | idle_inhibitor |
+| `wayland-client 0.31` + `wayland-protocols 0.32` + `gdk4-wayland 0.11` | idle_inhibitor |
 | `system-tray 0.8.9` (вендорен) | tray |
 | `pipewire 0.10` | wireplumber, privacy |
 | `udev 0.9` | хотплаг battery/backlight (`libudev-dev`/`systemd-devel`) |

@@ -1,5 +1,13 @@
 //! `waybar-rs` — a Rust reimplementation of Waybar.
 
+// `gtk4-layer-shell` interposes libwayland symbols from its own `.so`, which
+// only works if it is initialized before `libwayland-client`. Declaring the
+// library here (the root crate is linked before its dependencies) keeps that
+// order even though `idle_inhibitor` links libwayland directly. See AGENTS.md
+// §10 and gtk4-layer-shell's `linking.md`.
+#[link(name = "gtk4-layer-shell")]
+unsafe extern "C" {}
+
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 

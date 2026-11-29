@@ -1,12 +1,13 @@
 //! `idle_inhibitor` — presentation mode via the Wayland idle-inhibit protocol.
 //!
-//! Upstream Waybar creates a `zwp_idle_inhibitor_v1` object on the bar surface.
-//! We cannot reach GDK's surface from `gtk4-layer-shell` without pulling in the
-//! whole `gdk4-wayland` stack, so the module opens its own Wayland connection,
-//! binds `zwp_idle_inhibit_manager_v1`, and keeps an inhibitor alive on a
-//! private (never-mapped) `wl_surface`. wlroots/sway only track the inhibitor's
-//! presence for the surface's lifetime, so this inhibits `swayidle` exactly like
-//! the upstream module does.
+//! The inhibitor is created on the bar's own layer-shell surface, like
+//! upstream Waybar: sway 1.11+ ignores an inhibitor whose surface is neither a
+//! mapped layer surface nor a visible view, so a private never-mapped
+//! `wl_surface` no longer inhibits anything. The surface comes from GDK
+//! (`gdk4-wayland`), and the protocol objects are created on GDK's own
+//! connection through a guest backend — see `AGENTS.md` §10 for the lifetime
+//! rules (create only after the window is mapped and painted; never send
+//! requests for a surface that may already be gone).
 //!
 //! Only the pieces the config actually uses are implemented: the click toggle
 //! and the optional `timeout` countdown. `dynamic-timeouts`, `signal` and
@@ -17,12 +18,13 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use gdk4_wayland::prelude::WaylandSurfaceExtManual;
+use gtk::prelude::*;
 use tracing::{debug, warn};
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
-use wayland_client::protocol::wl_compositor::{self, WlCompositor};
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
-use wayland_client::protocol::wl_surface::{self, WlSurface};
-use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle};
+use wayland_client::protocol::wl_surface::WlSurface;
+use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
 use wayland_protocols::wp::idle_inhibit::zv1::client::zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1;
 use wayland_protocols::wp::idle_inhibit::zv1::client::zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1;
 
@@ -36,7 +38,15 @@ use crate::label::LabelModule;
 /// upstream's process-wide `IdleInhibitor::status` static.
 static STATUS: AtomicBool = AtomicBool::new(false);
 
-/// The dispatch state for the module's private Wayland connection.
+thread_local! {
+    /// Every live module instance, so a toggle (or a timeout) updates all bars.
+    /// Entries are removed in `Drop`; the GTK widget refs are deliberately
+    /// strong, but the module and the window share the same owner (the bar),
+    /// and the entry goes away with the module.
+    static INSTANCES: RefCell<Vec<Instance>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The dispatch state for the guest connection built on GDK's `wl_display`.
 struct WaylandState;
 
 impl Dispatch<WlRegistry, GlobalListContents> for WaylandState {
@@ -51,30 +61,47 @@ impl Dispatch<WlRegistry, GlobalListContents> for WaylandState {
     }
 }
 
-wayland_client::delegate_noop!(WaylandState: wl_compositor::WlCompositor);
-wayland_client::delegate_noop!(WaylandState: ignore wl_surface::WlSurface);
 wayland_client::delegate_noop!(WaylandState: ZwpIdleInhibitManagerV1);
 wayland_client::delegate_noop!(WaylandState: ZwpIdleInhibitorV1);
 
-/// The private Wayland connection plus the objects needed to (de)activate.
+/// Protocol objects created on the bar's surface.
+///
+/// The connection is a guest backend wrapping GDK's `wl_display`: dropping it
+/// must never close the display. The manager and the queue live as long as the
+/// surface is realized; only the inhibitor is created and destroyed on toggles.
+/// The inhibitor proxy is never destroyed on drop when the surface may already
+/// be gone — the server cleans it up with the surface.
 struct Wayland {
     conn: Connection,
+    /// Kept alive because the queue handle below belongs to it. Idle-inhibit
+    /// objects emit no events, but draining it after each toggle recycles
+    /// `delete_id` events instead of buffering them forever.
     queue: EventQueue<WaylandState>,
     qh: QueueHandle<WaylandState>,
     manager: ZwpIdleInhibitManagerV1,
-    surface: WlSurface,
-    inhibitor: Option<ZwpIdleInhibitorV1>,
+    /// The surface the inhibitor was created on, kept to compare on toggles.
+    inhibitor: Option<(WlSurface, ZwpIdleInhibitorV1)>,
+}
+
+/// The bar's mapped Wayland surface, if the window is realized.
+fn bar_surface(window: &gtk::ApplicationWindow) -> Option<WlSurface> {
+    let surface = window.surface()?;
+    let surface = surface.downcast::<gdk4_wayland::WaylandSurface>().ok()?;
+    surface.wl_surface()
 }
 
 impl Wayland {
-    fn connect() -> Option<Self> {
-        let conn = match Connection::connect_to_env() {
-            Ok(conn) => conn,
-            Err(err) => {
-                warn!("idle_inhibitor: cannot connect to Wayland: {err}");
-                return None;
-            }
+    fn connect(window: &gtk::ApplicationWindow) -> Option<Self> {
+        let Some(wl_surface) = bar_surface(window) else {
+            warn!("idle_inhibitor: bar has no wl_surface");
+            return None;
         };
+        let Some(backend) = wl_surface.backend().upgrade() else {
+            warn!("idle_inhibitor: GDK Wayland backend is gone");
+            return None;
+        };
+
+        let conn = Connection::from_backend(backend);
         let (globals, queue) = match registry_queue_init::<WaylandState>(&conn) {
             Ok(pair) => pair,
             Err(err) => {
@@ -83,13 +110,6 @@ impl Wayland {
             }
         };
         let qh = queue.handle();
-        let compositor: WlCompositor = match globals.bind(&qh, 1..=6, ()) {
-            Ok(compositor) => compositor,
-            Err(err) => {
-                warn!("idle_inhibitor: wl_compositor unavailable: {err}");
-                return None;
-            }
-        };
         let manager: ZwpIdleInhibitManagerV1 = match globals.bind(&qh, 1..=1, ()) {
             Ok(manager) => manager,
             Err(err) => {
@@ -97,64 +117,127 @@ impl Wayland {
                 return None;
             }
         };
-        let surface = compositor.create_surface(&qh, ());
-        let _ = conn.flush();
+        debug!("idle_inhibitor: attached to the bar surface");
+
         Some(Wayland {
             conn,
             queue,
             qh,
             manager,
-            surface,
             inhibitor: None,
         })
     }
 
-    fn set(&mut self, active: bool) {
-        match (active, self.inhibitor.is_some()) {
-            (true, false) => {
-                let inhibitor = self.manager.create_inhibitor(&self.surface, &self.qh, ());
-                self.inhibitor = Some(inhibitor);
+    /// Create the inhibitor on the current bar surface, or destroy it.
+    fn set(&mut self, active: bool, window: &gtk::ApplicationWindow) {
+        if active {
+            let Some(surface) = bar_surface(window) else {
+                debug!("idle_inhibitor: bar surface is not available");
+                return;
+            };
+            if let Some((current, _)) = &self.inhibitor
+                && current.id() == surface.id()
+            {
+                return;
             }
-            (false, true) => {
-                if let Some(inhibitor) = self.inhibitor.take() {
-                    inhibitor.destroy();
-                }
-            }
-            _ => return,
+            // The old surface is gone; do not send `destroy` on it.
+            self.inhibitor = None;
+            let inhibitor = self.manager.create_inhibitor(&surface, &self.qh, ());
+            self.inhibitor = Some((surface, inhibitor));
+        } else if let Some((surface, inhibitor)) = self.inhibitor.take()
+            && surface.is_alive()
+        {
+            inhibitor.destroy();
         }
         let _ = self.conn.flush();
-        // Drain any `delete_id`/error events so the socket does not fill up.
-        let _ = self.queue.roundtrip(&mut WaylandState);
+        // Recycle `delete_id` for destroyed proxies; never blocks.
+        let _ = self.queue.dispatch_pending(&mut WaylandState);
     }
 }
 
-/// Mutable module state, shared with the click handler and the countdown timer.
+impl Drop for Wayland {
+    fn drop(&mut self) {
+        // The inhibitor belongs to the surface and may outlive us if the window
+        // is being torn down: never send requests for it here.
+        self.inhibitor = None;
+        // The manager is display-global, so it is safe to release explicitly.
+        self.manager.destroy();
+        let _ = self.conn.flush();
+    }
+}
+
+/// Mutable module state, shared with the click handler, the window hooks and
+/// the countdown timer.
 struct Shared {
     wayland: Option<Wayland>,
     activated: bool,
     timeout_minutes: f64,
     /// When the current activation runs out (mirrors `deactivationTime`).
     deactivation: Instant,
+    /// The per-minute countdown; removed when the module is dropped.
+    timer: Option<gtk::glib::SourceId>,
+    /// One-shot after `map`: sway must have seen the surface commit before the
+    /// inhibitor is created, otherwise it caches "inactive" and never rechecks.
+    deferred: Option<gtk::glib::SourceId>,
 }
 
 impl Shared {
-    fn set_activated(&mut self, active: bool) {
-        if self.activated == active {
+    /// Show or hide the inhibitor without touching the global status.
+    fn apply(&mut self, active: bool, window: &gtk::ApplicationWindow, inner: &LabelModule) {
+        self.activated = active;
+        if active {
+            self.deactivation =
+                Instant::now() + Duration::from_secs_f64(self.timeout_minutes.max(0.0) * 60.0);
+            self.ensure_inhibitor(window);
+        } else {
+            self.cancel_deferred();
+            if let Some(wayland) = self.wayland.as_mut() {
+                wayland.set(false, window);
+            }
+        }
+        render(inner, self);
+    }
+
+    fn cancel_deferred(&mut self) {
+        if let Some(source) = self.deferred.take() {
+            source.remove();
+        }
+    }
+
+    /// Create the inhibitor if needed; the window must be mapped, otherwise
+    /// sway would consider the layer surface inactive.
+    fn ensure_inhibitor(&mut self, window: &gtk::ApplicationWindow) {
+        if !window.is_mapped() {
+            debug!("idle_inhibitor: waiting for the bar surface to map");
             return;
         }
-        self.activated = active;
-        STATUS.store(active, Ordering::Relaxed);
-        debug!(
-            "idle_inhibitor: {}",
-            if active { "activated" } else { "deactivated" }
-        );
+        if self.wayland.is_none() {
+            self.wayland = Wayland::connect(window);
+        }
         if let Some(wayland) = self.wayland.as_mut() {
-            wayland.set(active);
+            wayland.set(true, window);
         }
     }
 
     fn timeleft(&self) -> i64 {
         remaining_minutes(self.deactivation, Instant::now())
+    }
+}
+
+/// A live module instance: used to keep every bar's label and inhibitor in sync
+/// with the process-wide [`STATUS`].
+#[derive(Clone)]
+struct Instance {
+    shared: Rc<RefCell<Shared>>,
+    inner: LabelModule,
+    window: gtk::ApplicationWindow,
+}
+
+impl Instance {
+    fn apply(&self, active: bool) {
+        self.shared
+            .borrow_mut()
+            .apply(active, &self.window, &self.inner);
     }
 }
 
@@ -169,9 +252,43 @@ fn remaining_minutes(deactivation: Instant, now: Instant) -> i64 {
     (seconds / 60.0) as i64
 }
 
+/// Set the global status and update every module instance. Must run on the GTK
+/// main thread (all callers do).
+fn set_status(active: bool) {
+    STATUS.store(active, Ordering::Relaxed);
+    debug!(
+        "idle_inhibitor: {}",
+        if active { "activated" } else { "deactivated" }
+    );
+    let instances = INSTANCES.with(|list| list.borrow().clone());
+    for instance in instances {
+        instance.apply(active);
+    }
+}
+
+/// Defer creating the inhibitor until GTK has painted and committed the mapped
+/// bar surface. Creating it directly from the `map` signal races sway: it may
+/// inspect the inhibitor before it has seen the surface as mapped and cache
+/// "inactive" without rechecking (layer-surface maps do not always produce a
+/// transaction that would trigger `sway_idle_inhibit_v1_check_active`).
+fn schedule_ensure(shared: &Rc<RefCell<Shared>>, window: &gtk::ApplicationWindow) {
+    shared.borrow_mut().cancel_deferred();
+    let timer_state = shared.clone();
+    let timer_window = window.clone();
+    let source = gtk::glib::timeout_add_local_once(Duration::from_millis(150), move || {
+        let mut state = timer_state.borrow_mut();
+        state.deferred = None;
+        if state.activated {
+            state.ensure_inhibitor(&timer_window);
+        }
+    });
+    shared.borrow_mut().deferred = Some(source);
+}
+
 struct IdleInhibitor {
     inner: LabelModule,
     shared: Rc<RefCell<Shared>>,
+    window: gtk::ApplicationWindow,
 }
 
 impl Module for IdleInhibitor {
@@ -182,59 +299,115 @@ impl Module for IdleInhibitor {
     fn start(&self) {
         let inner = self.inner.clone();
         let shared = self.shared.clone();
+        let window = self.window.clone();
 
-        {
-            let mut state = shared.borrow_mut();
-            state.timeout_minutes = inner.option_f64("timeout", 0.0);
-            state.deactivation =
-                Instant::now() + Duration::from_secs_f64(state.timeout_minutes.max(0.0) * 60.0);
-            state.wayland = Wayland::connect();
-
-            // `start-activated` toggles the shared status to match the config,
-            // like upstream (only meaningful for the first module).
-            if let Some(start) = inner
+        // `start-activated` is honoured by the first module only, like
+        // upstream; later instances follow the process-wide status.
+        let first = INSTANCES.with(|list| list.borrow().len() == 1);
+        if first
+            && let Some(start) = inner
                 .config()
                 .get("start-activated")
                 .and_then(|v| v.as_bool())
-            {
-                state.activated = !start;
-                state.set_activated(start);
-            } else if STATUS.load(Ordering::Relaxed) {
-                state.activated = false;
-                state.set_activated(true);
-            }
+        {
+            STATUS.store(start, Ordering::Relaxed);
         }
 
-        render(&inner, &shared.borrow());
+        shared.borrow_mut().timeout_minutes = inner.option_f64("timeout", 0.0);
+        let status = STATUS.load(Ordering::Relaxed);
+        if first {
+            set_status(status);
+        } else {
+            // Follow the process-wide status without resetting other bars'
+            // countdowns.
+            shared.borrow_mut().apply(status, &window, &inner);
+        }
 
         // Left click toggles the inhibitor. `attach_actions` still runs any
         // configured `on-click*` command independently.
-        let click_state = shared.clone();
-        let click_inner = inner.clone();
         attach_single_click(&inner.widget(), inner.config(), 1, move |_| {
-            let mut state = click_state.borrow_mut();
-            let next = !state.activated;
-            if next {
-                state.deactivation =
-                    Instant::now() + Duration::from_secs_f64(state.timeout_minutes.max(0.0) * 60.0);
-            }
-            state.set_activated(next);
-            render(&click_inner, &state);
+            set_status(!STATUS.load(Ordering::Relaxed));
         });
 
-        // Per-minute countdown: deactivate when the timeout runs out.
+        // The inhibitor can only live on a mapped layer surface, and sway must
+        // have processed the surface commit first, so defer to the next frame.
+        let map_state = shared.clone();
+        window.connect_map(move |window| {
+            if map_state.borrow().activated {
+                schedule_ensure(&map_state, window);
+            }
+        });
+
+        let unmap_state = shared.clone();
+        window.connect_unmap(move |window| {
+            let mut state = unmap_state.borrow_mut();
+            state.cancel_deferred();
+            if let Some(wayland) = state.wayland.as_mut() {
+                wayland.set(false, window);
+            }
+        });
+
+        // The surface is released on unrealize; on destroy it may already be
+        // gone. Drop the connection in both cases without touching the
+        // inhibitor: the server cleans it up with the surface.
+        let unrealize_state = shared.clone();
+        window.connect_unrealize(move |_| {
+            let mut state = unrealize_state.borrow_mut();
+            state.cancel_deferred();
+            state.wayland = None;
+        });
+
+        let destroy_state = shared.clone();
+        window.connect_destroy(move |_| {
+            let mut state = destroy_state.borrow_mut();
+            state.cancel_deferred();
+            state.wayland = None;
+        });
+
+        // Per-minute countdown: deactivate when the timeout runs out. The
+        // timer keeps running for the module's lifetime and is removed in
+        // `Drop`.
         let timer_state = shared.clone();
         let timer_inner = inner.clone();
-        timer::every_seconds(60, move || {
-            let mut state = timer_state.borrow_mut();
-            if !state.activated || state.timeout_minutes <= 0.0 {
-                return;
-            }
-            if state.timeleft() <= 0 {
+        let timer = timer::every_seconds(60, move || {
+            let expired = {
+                let state = timer_state.borrow();
+                state.activated
+                    && state.timeout_minutes > 0.0
+                    && state.deactivation <= Instant::now()
+            };
+            if expired {
                 debug!("idle_inhibitor: deactivating by timeout");
-                state.set_activated(false);
+                set_status(false);
+            } else {
+                let state = timer_state.borrow();
+                if state.activated {
+                    render(&timer_inner, &state);
+                }
             }
-            render(&timer_inner, &state);
+        });
+        shared.borrow_mut().timer = Some(timer);
+    }
+}
+
+impl Drop for IdleInhibitor {
+    fn drop(&mut self) {
+        {
+            let mut state = self.shared.borrow_mut();
+            state.cancel_deferred();
+            if let Some(timer) = state.timer.take() {
+                timer.remove();
+            }
+            // The window is still owned by the module here, so the surface is
+            // either mapped or merely unmapped; destroying the inhibitor now is
+            // safe (the `unmap`/`destroy` hooks already did it otherwise).
+            if let Some(wayland) = state.wayland.as_mut() {
+                wayland.set(false, &self.window);
+            }
+        }
+        INSTANCES.with(|list| {
+            list.borrow_mut()
+                .retain(|instance| !Rc::ptr_eq(&instance.shared, &self.shared));
         });
     }
 }
@@ -264,15 +437,29 @@ fn render(inner: &LabelModule, state: &Shared) {
 
 pub fn register(reg: &mut Registry) {
     reg.register("idle_inhibitor", |init: &ModuleInit| {
+        let inner =
+            LabelModule::new("idle_inhibitor", &init.id, &init.config).with_context(&init.name);
+        let shared = Rc::new(RefCell::new(Shared {
+            wayland: None,
+            activated: false,
+            timeout_minutes: 0.0,
+            deactivation: Instant::now(),
+            timer: None,
+            deferred: None,
+        }));
+
+        INSTANCES.with(|list| {
+            list.borrow_mut().push(Instance {
+                shared: shared.clone(),
+                inner: inner.clone(),
+                window: init.window.clone(),
+            });
+        });
+
         Ok(Box::new(IdleInhibitor {
-            inner: LabelModule::new("idle_inhibitor", &init.id, &init.config)
-                .with_context(&init.name),
-            shared: Rc::new(RefCell::new(Shared {
-                wayland: None,
-                activated: false,
-                timeout_minutes: 0.0,
-                deactivation: Instant::now(),
-            })),
+            inner,
+            shared,
+            window: init.window.clone(),
         }))
     });
 }

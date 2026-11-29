@@ -22,6 +22,7 @@ zbus = { workspace = true, optional = true }
 nmrs = { workspace = true, optional = true }
 wayland-client = { workspace = true, optional = true }
 wayland-protocols = { workspace = true, optional = true }
+gdk4-wayland = { workspace = true, optional = true }
 pipewire = { workspace = true, optional = true }
 system-tray = { workspace = true, optional = true }
 
@@ -50,7 +51,7 @@ backlight = ["dep:zbus"]
 sway = ["dep:swayipc-async", "dep:futures-lite", "dep:regex"]
 keyboard = ["dep:evdev", "dep:libc"]
 custom = ["dep:tokio", "dep:libc"]
-idle-inhibitor = ["dep:wayland-client", "dep:wayland-protocols"]
+idle-inhibitor = ["dep:wayland-client", "dep:wayland-protocols", "dep:gdk4-wayland"]
 power-profiles-daemon = ["dep:zbus", "dep:futures-lite", "dep:tokio"]
 network = ["dep:nmrs", "dep:futures-lite", "dep:tokio"]
 wireplumber = ["dep:pipewire", "dep:tokio"]
