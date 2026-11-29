@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use gdk4_wayland::prelude::WaylandSurfaceExtManual;
 use gtk::prelude::*;
 use tracing::{debug, warn};
-use wayland_client::globals::{GlobalListContents, registry_queue_init};
+use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
 use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
@@ -37,6 +37,12 @@ use crate::label::LabelModule;
 /// Inhibitor state shared by every `idle_inhibitor` module, mirroring
 /// upstream's process-wide `IdleInhibitor::status` static.
 static STATUS: AtomicBool = AtomicBool::new(false);
+
+/// Whether the first module of the process has already taken `start-activated`
+/// into account. Kept apart from [`INSTANCES`] because that registry drains when
+/// the last bar goes away (monitor unplug), and a hotplug must not re-apply the
+/// config default over the shared status.
+static STATUS_INITIALISED: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     /// Every live module instance, so a toggle (or a timeout) updates all bars.
@@ -73,6 +79,11 @@ wayland_client::delegate_noop!(WaylandState: ZwpIdleInhibitorV1);
 /// be gone — the server cleans it up with the surface.
 struct Wayland {
     conn: Connection,
+    /// Scanner-generated proxies have no `Drop`, so the registry object would
+    /// leak on GDK's connection if it went out of scope right after `bind`.
+    /// Held (and released in `Drop` via `wl_fixes` where available) so it lives
+    /// exactly as long as this connection.
+    globals: Option<GlobalList>,
     /// Kept alive because the queue handle below belongs to it. Idle-inhibit
     /// objects emit no events, but draining it after each toggle recycles
     /// `delete_id` events instead of buffering them forever.
@@ -121,6 +132,7 @@ impl Wayland {
 
         Some(Wayland {
             conn,
+            globals: Some(globals),
             queue,
             qh,
             manager,
@@ -144,10 +156,16 @@ impl Wayland {
             self.inhibitor = None;
             let inhibitor = self.manager.create_inhibitor(&surface, &self.qh, ());
             self.inhibitor = Some((surface, inhibitor));
-        } else if let Some((surface, inhibitor)) = self.inhibitor.take()
-            && surface.is_alive()
-        {
-            inhibitor.destroy();
+        } else if let Some((surface, inhibitor)) = self.inhibitor.take() {
+            // `is_alive()` is useless for GDK's own proxies (the sys backend
+            // only tracks liveness of Rust-created objects), so ask the window
+            // instead: the inhibitor may only be destroyed while the surface it
+            // was created on is still the window's current, realized surface.
+            if let Some(current) = bar_surface(window)
+                && current.id() == surface.id()
+            {
+                inhibitor.destroy();
+            }
         }
         let _ = self.conn.flush();
         // Recycle `delete_id` for destroyed proxies; never blocks.
@@ -162,6 +180,11 @@ impl Drop for Wayland {
         self.inhibitor = None;
         // The manager is display-global, so it is safe to release explicitly.
         self.manager.destroy();
+        // Bounded by `wl_fixes`: without it the registry cannot be destroyed
+        // without closing the connection, so it stays with GDK's display.
+        if let Some(globals) = self.globals.take() {
+            globals.destroy();
+        }
         let _ = self.conn.flush();
     }
 }
@@ -301,9 +324,10 @@ impl Module for IdleInhibitor {
         let shared = self.shared.clone();
         let window = self.window.clone();
 
-        // `start-activated` is honoured by the first module only, like
-        // upstream; later instances follow the process-wide status.
-        let first = INSTANCES.with(|list| list.borrow().len() == 1);
+        // `start-activated` is honoured once per process, by the first module,
+        // like upstream; later instances (including bars re-created after a
+        // hotplug that dropped every bar) follow the process-wide status.
+        let first = !STATUS_INITIALISED.swap(true, Ordering::Relaxed);
         if first
             && let Some(start) = inner
                 .config()
@@ -405,7 +429,10 @@ impl Drop for IdleInhibitor {
                 wayland.set(false, &self.window);
             }
         }
-        INSTANCES.with(|list| {
+        // The module may be dropped from the app's own thread-local teardown,
+        // i.e. after `INSTANCES` has already been destroyed (see AGENTS.md §10),
+        // so a failed lookup must not panic here.
+        let _ = INSTANCES.try_with(|list| {
             list.borrow_mut()
                 .retain(|instance| !Rc::ptr_eq(&instance.shared, &self.shared));
         });
