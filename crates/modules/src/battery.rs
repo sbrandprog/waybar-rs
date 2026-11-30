@@ -9,6 +9,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use gtk::glib;
 use gtk::prelude::*;
 use serde_json::Value;
 use waybar_core::format::{self as fmt, Args, FmtArg};
@@ -24,6 +25,16 @@ struct Battery {
     window: gtk::ApplicationWindow,
     /// The `power_supply` monitor; dropping it stops the udev thread.
     subscription: RefCell<Option<udev::Subscription>>,
+    /// The periodic refresh; stopped in `Drop`.
+    timer: RefCell<Option<glib::SourceId>>,
+}
+
+impl Drop for Battery {
+    fn drop(&mut self) {
+        if let Some(id) = self.timer.borrow_mut().take() {
+            id.remove();
+        }
+    }
 }
 
 impl Module for Battery {
@@ -63,7 +74,8 @@ impl Module for Battery {
         match inner.interval_secs(60) {
             Some(secs) => {
                 let update = update.clone();
-                timer::every_seconds(secs, move || update());
+                let id = timer::every_seconds(secs, move || update());
+                *self.timer.borrow_mut() = Some(id);
             }
             None => update(),
         }
@@ -263,6 +275,7 @@ pub fn register(reg: &mut Registry) {
             inner: LabelModule::new("battery", &init.id, &init.config).with_context(&init.name),
             window: init.window.clone(),
             subscription: RefCell::new(None),
+            timer: RefCell::new(None),
         }))
     });
 }

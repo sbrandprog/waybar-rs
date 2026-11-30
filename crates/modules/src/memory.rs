@@ -1,5 +1,9 @@
 //! Memory usage module (`/proc/meminfo`).
 
+use std::cell::RefCell;
+
+use gtk::glib;
+
 use waybar_core::format::{Args, FmtArg};
 use waybar_core::{Module, ModuleInit, Registry, timer};
 
@@ -8,6 +12,16 @@ use crate::sysinfo::memory::{compute, parse_meminfo, parse_zfs_size, to_unit, un
 
 struct Memory {
     inner: LabelModule,
+    /// The periodic refresh; stopped in `Drop`.
+    timer: RefCell<Option<glib::SourceId>>,
+}
+
+impl Drop for Memory {
+    fn drop(&mut self) {
+        if let Some(id) = self.timer.borrow_mut().take() {
+            id.remove();
+        }
+    }
 }
 
 impl Module for Memory {
@@ -25,7 +39,8 @@ impl Module for Memory {
 
         match inner.interval_secs(30) {
             Some(secs) => {
-                timer::every_seconds(secs, update);
+                let id = timer::every_seconds(secs, update);
+                *self.timer.borrow_mut() = Some(id);
             }
             None => update(),
         }
@@ -96,6 +111,7 @@ pub fn register(reg: &mut Registry) {
     reg.register("memory", |init: &ModuleInit| {
         Ok(Box::new(Memory {
             inner: LabelModule::new("memory", &init.id, &init.config).with_context(&init.name),
+            timer: RefCell::new(None),
         }))
     });
 }

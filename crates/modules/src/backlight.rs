@@ -20,6 +20,7 @@ use std::cell::RefCell;
 use std::path::Path;
 use std::rc::Rc;
 
+use gtk::glib;
 use gtk::prelude::*;
 use tracing::{debug, warn};
 
@@ -58,6 +59,16 @@ struct Backlight {
     cmd_rx: RefCell<Option<async_channel::Receiver<Cmd>>>,
     /// The `backlight` monitor; dropping it stops the udev thread.
     subscription: RefCell<Option<udev::Subscription>>,
+    /// The periodic refresh; stopped in `Drop`.
+    timer: RefCell<Option<glib::SourceId>>,
+}
+
+impl Drop for Backlight {
+    fn drop(&mut self) {
+        if let Some(id) = self.timer.borrow_mut().take() {
+            id.remove();
+        }
+    }
 }
 
 impl Module for Backlight {
@@ -160,7 +171,8 @@ impl Module for Backlight {
         match inner.interval_secs(2) {
             Some(secs) => {
                 let full = full.clone();
-                timer::every_seconds(secs, move || full());
+                let id = timer::every_seconds(secs, move || full());
+                *self.timer.borrow_mut() = Some(id);
             }
             None => full(),
         }
@@ -356,6 +368,7 @@ pub fn register(reg: &mut Registry) {
             cmd_tx,
             cmd_rx: RefCell::new(Some(cmd_rx)),
             subscription: RefCell::new(None),
+            timer: RefCell::new(None),
         }))
     });
 }
