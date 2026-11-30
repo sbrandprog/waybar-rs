@@ -26,6 +26,17 @@ struct CssInner {
     monitors: RefCell<Vec<gtk::gio::FileMonitor>>,
 }
 
+impl CssInner {
+    fn reload(&self) {
+        if !self.path.exists() {
+            warn!("stylesheet disappeared: {}", self.path.display());
+            return;
+        }
+        self.provider.load_from_path(&self.path);
+        info!("reloaded stylesheet: {}", self.path.display());
+    }
+}
+
 impl Css {
     /// Load `path` into the default display.
     ///
@@ -73,12 +84,7 @@ impl Css {
 
     /// Re-parse the stylesheet. GTK re-applies the provider's rules itself.
     pub fn reload(&self) {
-        if !self.inner.path.exists() {
-            warn!("stylesheet disappeared: {}", self.inner.path.display());
-            return;
-        }
-        self.inner.provider.load_from_path(&self.inner.path);
-        info!("reloaded stylesheet: {}", self.inner.path.display());
+        self.inner.reload();
     }
 
     /// Watch the stylesheet and its `@import`ed files, reloading on change.
@@ -98,7 +104,9 @@ impl Css {
                 }
             };
 
-            let css = self.clone();
+            // Weak: the handle owns the monitor, so a strong clone here would
+            // keep the whole `CssInner` (provider and every monitor) alive.
+            let css = Rc::downgrade(&self.inner);
             monitor.connect_changed(move |_, changed, _, event| {
                 // A single save fires several events; reload once the write is
                 // complete, like upstream.
@@ -107,7 +115,9 @@ impl Css {
                         "stylesheet changed: {}",
                         changed.path().unwrap_or_default().display()
                     );
-                    css.reload();
+                    if let Some(inner) = css.upgrade() {
+                        inner.reload();
+                    }
                 }
             });
             self.inner.monitors.borrow_mut().push(monitor);
