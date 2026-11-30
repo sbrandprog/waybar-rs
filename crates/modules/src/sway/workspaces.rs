@@ -424,10 +424,6 @@ struct Ui {
 }
 
 impl Ui {
-    fn send(&self, command: impl Into<String>) {
-        let _ = self.command_tx.try_send(Command::Run(command.into()));
-    }
-
     fn attach_scroll(&self) {
         if self
             .config
@@ -437,7 +433,10 @@ impl Ui {
         {
             return;
         }
-        let ui = self.clone();
+        // Capture widget-free state: the controller lives on `box_`, which `Ui` owns.
+        let snapshot = self.snapshot.clone();
+        let config = self.config.clone();
+        let command_tx = self.command_tx.clone();
         let controller =
             gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::BOTH_AXES);
         controller.connect_scroll(move |_, dx, dy| {
@@ -446,55 +445,11 @@ impl Ui {
             if !down && !up {
                 return gtk::glib::Propagation::Proceed;
             }
-            ui.scroll(down);
+            scroll(&snapshot, &config, &command_tx, down);
             gtk::glib::Propagation::Proceed
         });
         self.box_.add_controller(controller);
         set_scroll_cursor(&self.box_, ScrollAxis::Both);
-    }
-
-    fn scroll(&self, down: bool) {
-        let all_outputs = self
-            .config
-            .get("all-outputs")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let snapshot = self.snapshot.borrow();
-        let Some(index) = snapshot.iter().position(|workspace| {
-            if all_outputs {
-                workspace.focused
-            } else {
-                workspace.visible || (!workspace.output.is_empty() && workspace.empty)
-            }
-        }) else {
-            return;
-        };
-        let current = snapshot[index].name.clone();
-        let reverse = self
-            .config
-            .get("reverse-scroll")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let prev = if down { reverse } else { !reverse };
-        let disable_wrap = self
-            .config
-            .get("disable-scroll-wraparound")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let next = cycle_name(&snapshot, index, prev, disable_wrap);
-        drop(snapshot);
-        if next == current {
-            return;
-        }
-
-        let warp = self.config.get("warp-on-scroll").and_then(|v| v.as_bool());
-        if warp == Some(false) {
-            self.send("mouse_warping none");
-        }
-        self.send(format!("workspace --no-auto-back-and-forth \"{next}\""));
-        if warp == Some(false) {
-            self.send("mouse_warping container");
-        }
     }
 
     fn apply(&self, workspaces: Vec<Workspace>) {
@@ -576,10 +531,12 @@ impl Ui {
             .and_then(|v| v.as_bool())
             .unwrap_or(false)
         {
-            let ui = self.clone();
+            let command_tx = self.command_tx.clone();
+            let config = self.config.clone();
             let workspace = workspace.clone();
             button.connect_clicked(move |_| {
-                ui.send(switch_command(&workspace, &ui.config));
+                let command = switch_command(&workspace, &config);
+                let _ = command_tx.try_send(Command::Run(command));
             });
             set_click_cursor(&button);
         }
@@ -673,6 +630,56 @@ impl Ui {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         button.set_visible(!current_only || workspace.focused);
+    }
+}
+
+/// Scroll without capturing `Ui` (and its widgets) in the box's controller.
+fn scroll(
+    snapshot: &Rc<RefCell<Vec<Workspace>>>,
+    config: &Value,
+    command_tx: &async_channel::Sender<Command>,
+    down: bool,
+) {
+    let all_outputs = config
+        .get("all-outputs")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let snapshot = snapshot.borrow();
+    let Some(index) = snapshot.iter().position(|workspace| {
+        if all_outputs {
+            workspace.focused
+        } else {
+            workspace.visible || (!workspace.output.is_empty() && workspace.empty)
+        }
+    }) else {
+        return;
+    };
+    let current = snapshot[index].name.clone();
+    let reverse = config
+        .get("reverse-scroll")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let prev = if down { reverse } else { !reverse };
+    let disable_wrap = config
+        .get("disable-scroll-wraparound")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let next = cycle_name(&snapshot, index, prev, disable_wrap);
+    drop(snapshot);
+    if next == current {
+        return;
+    }
+
+    let send = |command: String| {
+        let _ = command_tx.try_send(Command::Run(command));
+    };
+    let warp = config.get("warp-on-scroll").and_then(|v| v.as_bool());
+    if warp == Some(false) {
+        send("mouse_warping none".to_string());
+    }
+    send(format!("workspace --no-auto-back-and-forth \"{next}\""));
+    if warp == Some(false) {
+        send("mouse_warping container".to_string());
     }
 }
 
