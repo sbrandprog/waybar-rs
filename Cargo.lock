@@ -2032,7 +2032,7 @@ dependencies = [
 
 [[package]]
 name = "waybar-core"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -2048,7 +2048,7 @@ dependencies = [
 
 [[package]]
 name = "waybar-modules"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "async-channel",
  "chrono",
@@ -2074,7 +2074,7 @@ dependencies = [
 
 [[package]]
 name = "waybar-rs"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "anyhow",
  "gtk4",
