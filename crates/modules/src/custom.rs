@@ -4,6 +4,8 @@
 //! signal) and both `return-type` formats (`raw` and `json`).
 
 use std::cell::RefCell;
+use std::future::Future;
+use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -177,7 +179,7 @@ async fn worker(
             if stopped(&stop) {
                 break;
             }
-            let output = run_once(&config, &output_name, &pgid).await;
+            let output = run_once(&config, &output_name, &pgid, &stop).await;
             let _ = tx.send(output).await;
             match (&mut refresh, once) {
                 (Some(rx), true) => {
@@ -232,7 +234,7 @@ async fn worker(
                 if stopped(&stop) {
                     break;
                 }
-                let output = run_once(&config, &output_name, &pgid).await;
+                let output = run_once(&config, &output_name, &pgid, &stop).await;
                 let _ = tx.send(output).await;
             }
         }
@@ -372,19 +374,69 @@ fn shell(command: &str, output_name: &str) -> Command {
 }
 
 /// Run a command to completion, tracking its process group for `kill_group`.
-async fn run_capture(cmd: &mut Command, pgid: &AtomicI32) -> std::io::Result<std::process::Output> {
+async fn run_capture(
+    cmd: &mut Command,
+    pgid: &AtomicI32,
+    stop: &Option<async_channel::Receiver<()>>,
+) -> std::io::Result<std::process::Output> {
     let child = cmd.stdout(std::process::Stdio::piped()).spawn()?;
-    if let Some(pid) = child.id() {
-        pgid.store(pid as i32, Ordering::SeqCst);
+    let group = if let Some(pid) = child.id() {
+        let pid = pid as i32;
+        pgid.store(pid, Ordering::SeqCst);
+        pid
+    } else {
+        0
+    };
+
+    let mut wait = Box::pin(child.wait_with_output());
+    // `Drop` may have raced with the spawn and missed this group; kill it now.
+    let stopped_before_wait = stopped(stop);
+    if stopped_before_wait {
+        kill_group(group, libc::SIGTERM);
     }
-    let output = child.wait_with_output().await;
+
+    let output = if stopped_before_wait {
+        wait_after_kill(&mut wait, group).await
+    } else {
+        tokio::select! {
+            output = &mut wait => output,
+            _ = wait_stop(stop) => wait_after_kill(&mut wait, group).await,
+        }
+    };
     pgid.store(0, Ordering::SeqCst);
     output
 }
 
-async fn run_once(config: &Value, output_name: &str, pgid: &AtomicI32) -> Output {
+/// Terminate a child on module teardown: SIGTERM, then a bounded SIGKILL wait.
+async fn wait_after_kill<F, T>(wait: &mut Pin<Box<F>>, group: i32) -> std::io::Result<T>
+where
+    F: Future<Output = std::io::Result<T>>,
+{
+    kill_group(group, libc::SIGTERM);
+    match tokio::time::timeout(Duration::from_secs(1), wait.as_mut()).await {
+        Ok(output) => output,
+        Err(_) => {
+            kill_group(group, libc::SIGKILL);
+            // An escaped descendant may hold stdout open; bound the final wait.
+            match tokio::time::timeout(Duration::from_secs(1), wait.as_mut()).await {
+                Ok(output) => output,
+                Err(_) => Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "child did not exit after SIGKILL",
+                )),
+            }
+        }
+    }
+}
+
+async fn run_once(
+    config: &Value,
+    output_name: &str,
+    pgid: &AtomicI32,
+    stop: &Option<async_channel::Receiver<()>>,
+) -> Output {
     if let Some(exec_if) = config.get("exec-if").and_then(|v| v.as_str()) {
-        match run_capture(&mut shell(exec_if, output_name), pgid).await {
+        match run_capture(&mut shell(exec_if, output_name), pgid, stop).await {
             Ok(output) if output.status.success() => {}
             Ok(output) => {
                 return Output {
@@ -408,7 +460,7 @@ async fn run_once(config: &Value, output_name: &str, pgid: &AtomicI32) -> Output
             out: String::new(),
         };
     };
-    match run_capture(&mut shell(exec, output_name), pgid).await {
+    match run_capture(&mut shell(exec, output_name), pgid, stop).await {
         Ok(output) => Output {
             exit_code: output.status.code().unwrap_or(1),
             out: String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -454,6 +506,7 @@ async fn run_continuous(
         pgid.store(pid as i32, Ordering::SeqCst);
     }
 
+    let mut saw_stop = false;
     if let Some(stdout) = child.stdout.take() {
         let mut lines = BufReader::new(stdout).lines();
         loop {
@@ -473,27 +526,24 @@ async fn run_continuous(
                         break;
                     }
                 },
-                _ = wait_stop(stop) => break,
+                _ = wait_stop(stop) => {
+                    saw_stop = true;
+                    break;
+                }
             }
         }
     }
 
-    let status = if stopped(stop) {
-        // The read loop was interrupted by a drop. Kill the whole group here as
-        // well: `Drop` may have raced with the spawn and missed the pgid. Escalate
-        // to SIGKILL if the script ignores SIGTERM, so the worker cannot hang on
-        // `wait()` and orphan the process.
-        let group = pgid.load(Ordering::SeqCst);
-        kill_group(group, libc::SIGTERM);
-        match tokio::time::timeout(Duration::from_secs(1), child.wait()).await {
-            Ok(status) => status,
-            Err(_) => {
-                kill_group(group, libc::SIGKILL);
-                child.wait().await
-            }
-        }
+    // The read loop may have consumed the stop message, so wait stop-aware anyway.
+    let group = pgid.load(Ordering::SeqCst);
+    let mut wait = Box::pin(child.wait());
+    let status = if saw_stop || stopped(stop) {
+        wait_after_kill(&mut wait, group).await
     } else {
-        child.wait().await
+        tokio::select! {
+            status = &mut wait => status,
+            _ = wait_stop(stop) => wait_after_kill(&mut wait, group).await,
+        }
     };
 
     match status {
