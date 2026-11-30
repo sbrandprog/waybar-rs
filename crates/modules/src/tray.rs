@@ -13,7 +13,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use gtk::gio;
 use gtk::gio::prelude::*;
@@ -40,6 +40,16 @@ const DEFAULT_ICON_SIZE: i32 = 16;
 /// place in its queue) and the item/menu state. Sharing it also keeps the host
 /// alive across monitor hotplug, when individual bars disappear.
 static CLIENT: OnceCell<Arc<Client>> = OnceCell::const_new();
+
+/// Icon theme search paths already added to the display's icon theme.
+///
+/// `GtkIconTheme` never deduplicates or removes a search path, and every add
+/// drops the whole icon cache and re-reads the theme files
+/// (`gtk_icon_theme_add_search_path` -> `do_theme_change`). The set therefore
+/// has to outlive a single bar: bars are recreated on monitor hotplug and would
+/// otherwise register the same path again for every item that reports one.
+static REGISTERED_ICON_PATHS: LazyLock<Mutex<HashSet<String>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
 
 /// A message from the tray client to the GTK thread.
 enum Msg {
@@ -71,7 +81,6 @@ struct TrayUi {
     icon_size: i32,
     show_passive: bool,
     ignore_list: Vec<String>,
-    registered_icon_paths: HashSet<String>,
     open_menu: Option<OpenMenu>,
     /// Set by `Tray::drop`; rejects messages queued on the main thread.
     stopped: bool,
@@ -372,11 +381,20 @@ fn apply(ui: &Rc<RefCell<TrayUi>>, key: &str, item: &StatusNotifierItem) {
 
     let mut ui = ui.borrow_mut();
 
-    if let Some(path) = &item.icon_theme_path
-        && ui.registered_icon_paths.insert(path.clone())
-        && let Some(theme) = icon_theme()
-    {
-        theme.add_search_path(path);
+    if let Some(path) = &item.icon_theme_path {
+        // Process-wide: a bar recreated on hotplug must not add the same path
+        // to the display theme again (see `REGISTERED_ICON_PATHS`). Record it
+        // only once the theme exists: with no display the path was never added
+        // and must stay eligible for a later attempt.
+        if let Some(theme) = icon_theme() {
+            let fresh = REGISTERED_ICON_PATHS
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .insert(path.clone());
+            if fresh {
+                theme.add_search_path(path);
+            }
+        }
     }
 
     let Some(widget) = ui.widgets.get_mut(key) else {
@@ -965,7 +983,6 @@ pub fn register(reg: &mut Registry) {
                         .collect()
                 })
                 .unwrap_or_default(),
-            registered_icon_paths: HashSet::new(),
             open_menu: None,
             stopped: false,
         };
