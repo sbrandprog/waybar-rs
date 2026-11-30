@@ -47,8 +47,16 @@ impl Registry {
     }
 
     fn remove(&mut self, slot: usize) {
-        if let Some(entry) = self.callbacks.get_mut(slot) {
-            *entry = None;
+        let Some(entry) = self.callbacks.get_mut(slot) else {
+            return;
+        };
+        *entry = None;
+        // Reclaim dead slots: the registry is process-lifetime and bars are
+        // recreated on monitor hotplug, so leaving a `None` per teardown would
+        // grow the vector forever. Only trailing slots are dropped, so the
+        // indices of live callbacks stay valid.
+        while self.callbacks.last().is_some_and(Option::is_none) {
+            self.callbacks.pop();
         }
     }
 
@@ -152,5 +160,20 @@ mod tests {
             callback();
         }
         assert_eq!(hits.get(), 1);
+    }
+
+    #[test]
+    fn remove_reclaims_trailing_slots_only() {
+        let mut registry = Registry::default();
+        let first = registry.add(Rc::new(|| {}));
+        let second = registry.add(Rc::new(|| {}));
+        assert_eq!(registry.callbacks.len(), 2);
+
+        // A live callback keeps the vector from shrinking below it.
+        registry.remove(first);
+        assert_eq!(registry.callbacks.len(), 2);
+
+        registry.remove(second);
+        assert!(registry.callbacks.is_empty());
     }
 }
