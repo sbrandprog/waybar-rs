@@ -70,7 +70,8 @@ struct Ui {
 }
 
 struct PowerProfilesDaemon {
-    inner: LabelModule,
+    /// Shared so the click handler can use `Rc::downgrade`.
+    inner: Rc<LabelModule>,
     ui: Rc<RefCell<Ui>>,
     cmd_tx: async_channel::Sender<Cmd>,
     cmd_rx: RefCell<Option<async_channel::Receiver<Cmd>>>,
@@ -100,7 +101,7 @@ impl Module for PowerProfilesDaemon {
         // Left click cycles forward, any other button cycles backward. The label
         // is advanced optimistically so a quick second click computes the next
         // target from the new profile, not the stale one.
-        let inner = self.inner.clone();
+        let inner = Rc::downgrade(&self.inner);
         let ui = self.ui.clone();
         let cmd_tx = self.cmd_tx.clone();
         attach_single_click(
@@ -108,6 +109,9 @@ impl Module for PowerProfilesDaemon {
             self.inner.config(),
             0,
             move |button| {
+                let Some(inner) = inner.upgrade() else {
+                    return;
+                };
                 let mut ui = ui.borrow_mut();
                 if !ui.data.connected || ui.data.profiles.is_empty() {
                     return;
@@ -418,8 +422,10 @@ pub fn register(reg: &mut Registry) {
         let (cmd_tx, cmd_rx) = bridge::channel::<Cmd>();
         let (stop_tx, stop_rx) = bridge::channel::<()>();
         Ok(Box::new(PowerProfilesDaemon {
-            inner: LabelModule::new("power-profiles-daemon", &init.id, &init.config)
-                .with_context(&init.name),
+            inner: Rc::new(
+                LabelModule::new("power-profiles-daemon", &init.id, &init.config)
+                    .with_context(&init.name),
+            ),
             ui: Rc::new(RefCell::new(Ui::default())),
             cmd_tx,
             cmd_rx: RefCell::new(Some(cmd_rx)),

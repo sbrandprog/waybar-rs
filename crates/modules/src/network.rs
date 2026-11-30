@@ -120,7 +120,8 @@ struct Ui {
 }
 
 struct Network {
-    inner: LabelModule,
+    /// Shared so the click handler can use `Rc::downgrade`.
+    inner: Rc<LabelModule>,
     ui: Rc<RefCell<Ui>>,
     config: Value,
     stop_tx: async_channel::Sender<()>,
@@ -148,8 +149,11 @@ impl Module for Network {
         // `format-alt` toggles on the configured button (left by default).
         if let Some(button) = alt_click_button(&self.config) {
             let ui = self.ui.clone();
-            let inner = self.inner.clone();
+            let inner = Rc::downgrade(&self.inner);
             attach_single_click(&self.inner.widget(), &self.config, button, move |_| {
+                let Some(inner) = inner.upgrade() else {
+                    return;
+                };
                 let mut ui = ui.borrow_mut();
                 ui.alt = !ui.alt;
                 render(&inner, &mut ui);
@@ -727,7 +731,9 @@ pub fn register(reg: &mut Registry) {
     reg.register("network", |init: &ModuleInit| {
         let (stop_tx, stop_rx) = bridge::channel::<()>();
         Ok(Box::new(Network {
-            inner: LabelModule::new("network", &init.id, &init.config).with_context(&init.name),
+            inner: Rc::new(
+                LabelModule::new("network", &init.id, &init.config).with_context(&init.name),
+            ),
             ui: Rc::new(RefCell::new(Ui {
                 data: NetState::default(),
                 state_class: None,
