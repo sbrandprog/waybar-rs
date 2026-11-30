@@ -416,7 +416,7 @@ Conventional commits (`feat(modules): ...`, `fix: ...`, `docs: ...`). Один �
 | Крейт | Для чего |
 |---|---|
 | `gtk4 0.11` (features `v4_12`) | UI |
-| `gtk4-layer-shell 0.8` | layer-shell |
+| `gtk4-layer-shell 0.9` | layer-shell |
 | `json5` → `serde_json` | JSONC-конфиг |
 | `chrono` (`clock`, `unstable-locales`) / `chrono-tz 0.10` | clock, локали, таймзоны |
 | `swayipc-async 3.0` | sway-модули |
