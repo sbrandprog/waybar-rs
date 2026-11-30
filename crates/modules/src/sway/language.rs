@@ -33,6 +33,14 @@ struct LanguageState {
 
 struct Language {
     inner: LabelModule,
+    stop_tx: async_channel::Sender<()>,
+    stop_rx: RefCell<Option<async_channel::Receiver<()>>>,
+}
+
+impl Drop for Language {
+    fn drop(&mut self) {
+        let _ = self.stop_tx.try_send(());
+    }
 }
 
 impl Module for Language {
@@ -45,9 +53,15 @@ impl Module for Language {
         let config = inner.config().clone();
 
         let (tx, rx) = bridge::channel::<Option<LanguageState>>();
+        let stop = self.stop_rx.borrow_mut().take();
         {
             let config = config.clone();
-            bridge::spawn(async move { worker(config, tx).await });
+            bridge::spawn(async move {
+                let Some(stop) = stop else {
+                    return;
+                };
+                worker(config, tx, stop).await
+            });
         }
 
         let applied: Rc<RefCell<String>> = Rc::new(RefCell::new(String::new()));
@@ -55,7 +69,11 @@ impl Module for Language {
     }
 }
 
-async fn worker(config: Value, tx: async_channel::Sender<Option<LanguageState>>) {
+async fn worker(
+    config: Value,
+    tx: async_channel::Sender<Option<LanguageState>>,
+    stop: async_channel::Receiver<()>,
+) {
     let format = config
         .get("format")
         .and_then(|v| v.as_str())
@@ -106,7 +124,14 @@ async fn worker(config: Value, tx: async_channel::Sender<Option<LanguageState>>)
         let _ = tx.send(state_for(&map, &current_key)).await;
     }
 
-    while let Some(event) = events.next().await {
+    loop {
+        let event = tokio::select! {
+            _ = stop.recv() => return,
+            event = events.next() => event,
+        };
+        let Some(event) = event else {
+            return;
+        };
         let event = match event {
             Ok(event) => event,
             Err(err) => {
@@ -299,8 +324,11 @@ fn update(
 
 pub fn register(reg: &mut Registry) {
     reg.register("sway/language", |init: &ModuleInit| {
+        let (stop_tx, stop_rx) = bridge::channel::<()>();
         Ok(Box::new(Language {
             inner: LabelModule::new("language", &init.id, &init.config).with_context(&init.name),
+            stop_tx,
+            stop_rx: RefCell::new(Some(stop_rx)),
         }))
     });
 }

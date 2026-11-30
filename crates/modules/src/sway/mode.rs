@@ -3,6 +3,8 @@
 //! Subscribes to sway's `mode` event and renders the mode name; an empty or
 //! `default` mode hides the module, mirroring upstream.
 
+use std::cell::RefCell;
+
 use futures_lite::StreamExt;
 use swayipc_async::{Connection, Event, EventType};
 use tracing::{error, warn};
@@ -15,6 +17,14 @@ use crate::label::LabelModule;
 
 struct Mode {
     inner: LabelModule,
+    stop_tx: async_channel::Sender<()>,
+    stop_rx: RefCell<Option<async_channel::Receiver<()>>>,
+}
+
+impl Drop for Mode {
+    fn drop(&mut self) {
+        let _ = self.stop_tx.try_send(());
+    }
 }
 
 impl Module for Mode {
@@ -25,8 +35,12 @@ impl Module for Mode {
     fn start(&self) {
         let inner = self.inner.clone();
         let (tx, rx) = bridge::channel::<Option<String>>();
+        let stop = self.stop_rx.borrow_mut().take();
 
         bridge::spawn(async move {
+            let Some(stop) = stop else {
+                return;
+            };
             let conn = match Connection::new().await {
                 Ok(conn) => conn,
                 Err(err) => {
@@ -41,7 +55,14 @@ impl Module for Mode {
                     return;
                 }
             };
-            while let Some(event) = events.next().await {
+            loop {
+                let event = tokio::select! {
+                    _ = stop.recv() => break,
+                    event = events.next() => event,
+                };
+                let Some(event) = event else {
+                    break;
+                };
                 match event {
                     Ok(Event::Mode(event)) => {
                         let mode = if event.change == "default" {
@@ -83,6 +104,11 @@ pub fn register(reg: &mut Registry) {
         // Start hidden: an empty label still reserves its CSS margins, leaving a
         // phantom gap until the first real mode arrives.
         inner.set_visible(false);
-        Ok(Box::new(Mode { inner }))
+        let (stop_tx, stop_rx) = bridge::channel::<()>();
+        Ok(Box::new(Mode {
+            inner,
+            stop_tx,
+            stop_rx: RefCell::new(Some(stop_rx)),
+        }))
     });
 }
