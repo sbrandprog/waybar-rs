@@ -100,8 +100,16 @@ impl Drop for LedThread {
         if let Some(cmd) = self.cmd.take() {
             let _ = cmd.send_blocking(LedCommand::Stop);
         }
+        // Joining here would block the GTK main thread: the device thread can
+        // be inside `add_device_later` (up to `ADD_ATTEMPTS` * `ADD_RETRY_DELAY`)
+        // before it looks at the queue. Hand the join to a detached thread; the
+        // device thread owns no GTK state and exits on the queued `Stop`.
         if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
+            let _ = std::thread::Builder::new()
+                .name("waybar-keyboard-stop".to_string())
+                .spawn(move || {
+                    let _ = handle.join();
+                });
         }
     }
 }

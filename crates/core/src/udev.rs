@@ -12,7 +12,7 @@
 //! periodic timer as the source of truth and use this to react sooner.
 
 use std::ffi::OsStr;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
@@ -35,6 +35,10 @@ pub struct UdevEvent {
 /// A live udev subscription. Dropping it stops the monitor thread.
 pub struct Subscription {
     stop: Arc<AtomicBool>,
+    /// Written by `Drop` so the monitor thread leaves `poll(2)` at once instead
+    /// of waiting for `POLL_TIMEOUT_MS` to expire (the teardown join must not
+    /// stall the GTK main thread).
+    wake: Option<OwnedFd>,
     handle: Option<JoinHandle<()>>,
     rx: async_channel::Receiver<UdevEvent>,
 }
@@ -49,9 +53,14 @@ impl Subscription {
 impl Drop for Subscription {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        if let Some(wake) = &self.wake {
+            wake_thread(wake);
+        }
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
+        // Closed only after the thread that polls it has exited.
+        self.wake = None;
     }
 }
 
@@ -66,6 +75,16 @@ pub fn watch(subsystems: &[&str]) -> Option<Subscription> {
     let (tx, rx) = async_channel::unbounded();
     let stop = Arc::new(AtomicBool::new(false));
     let thread_stop = stop.clone();
+    let wake = wake_fd();
+    // A duplicate for the monitor thread: `Drop` keeps the original to signal
+    // it and closes it only after the thread has exited.
+    let thread_wake = wake.as_ref().and_then(|fd| match fd.try_clone() {
+        Ok(wake) => Some(wake),
+        Err(err) => {
+            debug!("udev: cannot duplicate wake fd: {err}");
+            None
+        }
+    });
 
     // `MonitorSocket` is `!Send` (it owns a raw libudev pointer), so the socket
     // is created and kept inside the thread rather than moved into it.
@@ -77,13 +96,21 @@ pub fn watch(subsystems: &[&str]) -> Option<Subscription> {
             };
             // libudev monitors are created non-blocking, so `iter()` never
             // blocks once `poll` has reported readability.
-            let mut poll_fd = libc::pollfd {
-                fd: socket.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
+            let mut poll_fds = [
+                libc::pollfd {
+                    fd: socket.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: thread_wake.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            let count = if thread_wake.is_some() { 2 } else { 1 };
             while !thread_stop.load(Ordering::Relaxed) {
-                let ready = unsafe { libc::poll(&mut poll_fd, 1, POLL_TIMEOUT_MS) };
+                let ready = unsafe { libc::poll(poll_fds.as_mut_ptr(), count, POLL_TIMEOUT_MS) };
                 if ready < 0 {
                     let err = std::io::Error::last_os_error();
                     if err.raw_os_error() == Some(libc::EINTR) {
@@ -107,9 +134,45 @@ pub fn watch(subsystems: &[&str]) -> Option<Subscription> {
 
     Some(Subscription {
         stop,
+        wake,
         handle: Some(handle),
         rx,
     })
+}
+
+/// Create the `eventfd` used to wake the monitor thread out of `poll(2)`.
+///
+/// Returns `None` when the kernel refuses it; the subscription then keeps the
+/// timeout-bound teardown.
+fn wake_fd() -> Option<OwnedFd> {
+    let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+    if fd < 0 {
+        debug!(
+            "udev: cannot create wake fd: {}",
+            std::io::Error::last_os_error()
+        );
+        return None;
+    }
+    // `eventfd` returned an owned descriptor, so taking it over is sound.
+    Some(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// Make the monitor thread's `poll(2)` return immediately.
+fn wake_thread(fd: &OwnedFd) {
+    let value: u64 = 1;
+    let written = unsafe {
+        libc::write(
+            fd.as_raw_fd(),
+            (&value as *const u64).cast(),
+            std::mem::size_of::<u64>(),
+        )
+    };
+    if written < 0 {
+        debug!(
+            "udev: cannot wake monitor thread: {}",
+            std::io::Error::last_os_error()
+        );
+    }
 }
 
 /// Create a libudev monitor for `subsystems`, logging and returning `None` on
@@ -200,5 +263,19 @@ mod tests {
         assert!(event.subsystem.is_empty());
         assert!(event.action.is_empty());
         assert_eq!(event.devtype.as_deref(), Some("x"));
+    }
+
+    #[test]
+    fn wake_fd_ends_a_poll_immediately() {
+        let wake = wake_fd().expect("eventfd is available on Linux");
+        let mut poll_fd = libc::pollfd {
+            fd: wake.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        wake_thread(&wake);
+        let ready = unsafe { libc::poll(&mut poll_fd, 1, 5_000) };
+        assert_eq!(ready, 1);
+        assert_ne!(poll_fd.revents & libc::POLLIN, 0);
     }
 }
