@@ -169,6 +169,18 @@ Conventional commits (`feat(modules): ...`, `fix: ...`, `docs: ...`). Один �
   подходящий под `output` (без `output` → на всех). Hotplug — через `items-changed`
   у `Display::monitors()` (в `gdk4` нет add/remove), удаление отложено в idle.
   `output-dimensions` не поддержан.
+- **Уборка ресурсов при удалении модуля.** Бар пересоздаётся на hotplug, поэтому всё,
+  что модуль запускает, должно умирать вместе с ним. Периодические `glib::SourceId`
+  хранятся в модуле и снимаются в `Drop` (`cpu`, `battery`, `memory`, `backlight`,
+  `keyboard-state`). Фоновый воркер получает stop-канал (`bridge::channel::<()>`),
+  `Drop` шлёт `try_send`, воркер соревнует его с событиями и при выходе роняет
+  соединение (`sway/mode`, `sway/language`, `sway/workspaces`, `tray`, `custom`,
+  `privacy`). Контроллеры, прикреплённые к виджету, не захватывают модуль/`Ui`
+  (цикл widget → controller → closure → widget): клики держат `Rc::downgrade`
+  (`network`, `power-profiles-daemon`), скролл — только state без виджетов
+  (`sway/workspaces`). `tray` в `Drop` дополнительно ставит флаг `stopped`
+  (отбрасывает уже стоящие в очереди main-thread сообщения) и отцепляет иконки,
+  разрывая `Rc<TrayUi>`-циклы.
 - **CSS под GTK4.** `style.css` читается как есть; селекторы GTK3
   `widget:first-child`/`widget:last-child` в GTK4 молча не матчатся (в живом конфиге
   заменены на `*:first-child`/`*:last-child`). Ошибки парсинга логируются
@@ -238,7 +250,9 @@ Conventional commits (`feat(modules): ...`, `fix: ...`, `docs: ...`). Один �
   Persistent-воркспейс переключается без `move workspace to output`. `event_worker`
   не переживает модуль: `Drop` шлёт стоп-сигнал, воркер соревнует `events.next()` и
   `stop.recv()` (через `poll_fn`, без tokio), затем роняет соединения и sender —
-  иначе хотплаг копил бы воркеры и IPC.
+  иначе хотплаг копил бы воркеры и IPC. Скролл-контроллер и кнопки захватывают
+  только snapshot/config/`command_tx`, а не `Ui`: иначе цикл widget → controller →
+  `Ui` → widget не давал бы `command_worker` завершиться.
 - **`keyboard-state`** держит `/dev/input/event*` с тремя lock-LED. Весь IO — в одном
   потоке (`waybar-keyboard`), владеющем `evdev::Device`: `poll(2)` + обязательный
   `Device::fetch_events` (непрочитанная очередь evdev навсегда оставляет `POLLIN` и
@@ -291,8 +305,10 @@ Conventional commits (`feat(modules): ...`, `fix: ...`, `docs: ...`). Один �
   (`tooltip`) экранируется всегда. `interval`/`restart-interval` принимают числовые
   строки наравне с числами (`"interval": "5"` — интервальный режим). Скрипт стартует
   в своей process group (`process_group(0)` + `PR_SET_PDEATHSIG`); по `Drop` группа
-  получает `SIGTERM`, через секунду — `SIGKILL`. `image-path`/`image-name` не
-  реализованы.
+  получает `SIGTERM`, через секунду — `SIGKILL`, ещё через секунду ожидание
+  обрывается (потомок с `setsid` может держать stdout). Stop учитывается и в
+  interval/signal-режимах (`run_capture`), а не только в continuous.
+  `image-path`/`image-name` не реализованы.
 - **`idle_inhibitor`** — через Wayland idle-inhibit, не через logind. Инхибитор
   вешается на **собственную layer-surface бара** (как в upstream Waybar), а не на
   приватный `wl_surface`: с sway 1.11 `sway_idle_inhibit_v1_is_active` считает
@@ -388,8 +404,10 @@ Conventional commits (`feat(modules): ...`, `fix: ...`, `docs: ...`). Один �
   старт клиента не кэшируется — следующий бар пробует снова. Настройки
   (`icon-size`, `show-passive-items`, `ignore-list`) остаются на бар. При `Lagged`
   в broadcast-потоке UI пересеивается из полного снимка (включая удаление
-  виджетов, которых больше нет). Вендоренный патч выбора имени host'а оставлен как
-  защита, хотя один клиент на процесс его уже не требует.
+  виджетов, которых больше нет). `Drop` ставит `stopped`, шлёт stop-воркеру и
+  отцепляет все item-виджеты: иначе их контроллеры держали бы `Rc<TrayUi>` и всё
+  поддерево. Вендоренный патч выбора имени host'а оставлен как защита, хотя один
+  клиент на процесс его уже не требует.
 - **Иконки privacy** лежат в `resources/icons/*.svg` и добавляются в icon theme через
   `core::icons::install`; читаются рядом с бинарником или из workspace.
 
