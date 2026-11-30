@@ -73,6 +73,8 @@ struct TrayUi {
     ignore_list: Vec<String>,
     registered_icon_paths: HashSet<String>,
     open_menu: Option<OpenMenu>,
+    /// Set by `Tray::drop`; rejects messages queued on the main thread.
+    stopped: bool,
 }
 
 struct OpenMenu {
@@ -88,6 +90,20 @@ struct Tray {
     wrapper: gtk::Box,
     icons: gtk::Box,
     ui: Rc<RefCell<TrayUi>>,
+    stop_tx: async_channel::Sender<()>,
+    stop_rx: RefCell<Option<async_channel::Receiver<()>>>,
+}
+
+impl Drop for Tray {
+    fn drop(&mut self) {
+        // Block queued messages, stop the worker, then detach items to break Rc cycles.
+        self.ui.borrow_mut().stopped = true;
+        let _ = self.stop_tx.try_send(());
+        let keys: Vec<String> = self.ui.borrow().widgets.keys().cloned().collect();
+        for key in keys {
+            remove_widget(&self.icons, &self.wrapper, &self.ui, &key);
+        }
+    }
 }
 
 impl Module for Tray {
@@ -97,8 +113,12 @@ impl Module for Tray {
 
     fn start(&self) {
         let (tx, rx) = bridge::channel::<Msg>();
+        let stop = self.stop_rx.borrow_mut().take();
 
         bridge::spawn(async move {
+            let Some(stop) = stop else {
+                return;
+            };
             let Some(client) = shared_client().await else {
                 return;
             };
@@ -108,7 +128,11 @@ impl Module for Tray {
             let map = client.items();
             let _ = tx.send(Msg::Init(client.clone(), map.clone())).await;
             loop {
-                match events.recv().await {
+                let event = tokio::select! {
+                    _ = stop.recv() => break,
+                    event = events.recv() => event,
+                };
+                match event {
                     Ok(TrayEvent::Add(key, item)) => {
                         let _ = tx.send(Msg::Add(key, item)).await;
                     }
@@ -154,6 +178,9 @@ async fn shared_client() -> Option<Arc<Client>> {
 }
 
 fn handle_msg(icons: &gtk::Box, wrapper: &gtk::Box, ui: &Rc<RefCell<TrayUi>>, msg: Msg) {
+    if ui.borrow().stopped {
+        return;
+    }
     match msg {
         Msg::Init(client, map) => {
             let entries: Vec<(String, StatusNotifierItem)> = {
@@ -940,12 +967,17 @@ pub fn register(reg: &mut Registry) {
                 .unwrap_or_default(),
             registered_icon_paths: HashSet::new(),
             open_menu: None,
+            stopped: false,
         };
+
+        let (stop_tx, stop_rx) = bridge::channel::<()>();
 
         Ok(Box::new(Tray {
             wrapper,
             icons,
             ui: Rc::new(RefCell::new(ui)),
+            stop_tx,
+            stop_rx: RefCell::new(Some(stop_rx)),
         }))
     });
 }
