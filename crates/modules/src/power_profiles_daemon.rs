@@ -11,6 +11,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use futures_lite::StreamExt;
+use futures_lite::future::poll_once;
 use tracing::{debug, warn};
 
 use waybar_core::bridge;
@@ -22,6 +23,13 @@ use crate::label::LabelModule;
 
 /// Delay before rebuilding the D-Bus session after a failure.
 const RETRY: Duration = Duration::from_secs(2);
+
+/// Upper bound for one D-Bus round trip. Without it a daemon that keeps the
+/// socket open but never replies would stall the worker forever.
+const CALL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Well-known name of the daemon; mirrors the proxy's `default_service`.
+const SERVICE: &str = "net.hadess.PowerProfiles";
 
 #[zbus::proxy(
     interface = "net.hadess.PowerProfiles",
@@ -113,20 +121,13 @@ impl Module for PowerProfilesDaemon {
                     return;
                 };
                 let mut ui = ui.borrow_mut();
-                if !ui.data.connected || ui.data.profiles.is_empty() {
+                if !ui.data.connected {
                     return;
                 }
-                let len = ui.data.profiles.len();
-                let index = ui
-                    .data
-                    .profiles
-                    .iter()
-                    .position(|profile| profile.name == ui.data.active.name)
-                    .unwrap_or(0);
-                let next = if button == 1 {
-                    (index + 1) % len
-                } else {
-                    (index + len - 1) % len
+                let Some(next) =
+                    next_profile_index(&ui.data.profiles, &ui.data.active.name, button)
+                else {
+                    return;
                 };
                 let target = ui.data.profiles[next].clone();
                 let name = target.name.clone();
@@ -153,64 +154,181 @@ async fn worker(
 ) {
     let mut warned = false;
     loop {
-        if session(&state_tx, &cmd_rx, &stop, &mut warned).await {
-            return;
+        // The bus connection and its owner watch outlive individual daemon
+        // sessions: while the daemon is absent a retry only asks the bus for the
+        // name, instead of reconnecting and rebuilding a property-cached proxy
+        // whose failed initial `GetAll` makes zbus log a WARN on every attempt.
+        let (conn, mut owner_changes) = match connect(&stop, &mut warned).await {
+            Ok(connected) => connected,
+            Err(err) if err.stopped() => return,
+            Err(_) => {
+                let _ = state_tx.send(ProfileState::default()).await;
+                if wait_or_stop(RETRY, &stop).await {
+                    return;
+                }
+                continue;
+            }
+        };
+
+        loop {
+            if session(
+                &conn,
+                &mut owner_changes,
+                &state_tx,
+                &cmd_rx,
+                &stop,
+                &mut warned,
+            )
+            .await
+            {
+                return;
+            }
+            // Keep the module hidden while the daemon is unreachable.
+            let _ = state_tx.send(ProfileState::default()).await;
+            if conn.is_closed() {
+                break;
+            }
+            // The bus announces when the name gets an owner again; `RETRY` stays
+            // as a safety net for a service that still has to be activated.
+            if wait_for_owner(&mut owner_changes, &stop).await {
+                return;
+            }
         }
-        // Keep the module hidden while the daemon is unreachable, then retry.
-        let _ = state_tx.send(ProfileState::default()).await;
+
+        // The connection itself is gone; back off before rebuilding it.
         if wait_or_stop(RETRY, &stop).await {
             return;
         }
     }
 }
 
-/// One proxy lifetime. Returns `true` when the module is being dropped.
-///
-/// A new proxy is built for every session: zbus caches a failed initial
-/// `GetAll` per proxy, which would otherwise make it fail forever.
-async fn session(
-    state_tx: &async_channel::Sender<ProfileState>,
-    cmd_rx: &async_channel::Receiver<Cmd>,
+/// Open the system bus and arm the daemon owner watch, keeping both for all
+/// following daemon sessions.
+async fn connect(
     stop: &async_channel::Receiver<()>,
     warned: &mut bool,
-) -> bool {
-    let conn = match zbus::Connection::system().await {
-        Ok(conn) => conn,
+) -> Result<(zbus::Connection, zbus::proxy::OwnerChangedStream<'static>), CallError<zbus::Error>> {
+    let builder = match zbus::connection::Builder::system() {
+        Ok(builder) => builder.method_timeout(CALL_TIMEOUT),
         Err(err) => {
             report(
                 warned,
                 format_args!("cannot connect to the system bus: {err}"),
             );
-            return false;
+            return Err(CallError::Failed(err));
         }
     };
-    let proxy = match PowerProfilesProxy::new(&conn).await {
+    let conn = match call(builder.build(), stop).await {
+        Ok(conn) => conn,
+        Err(err) => {
+            if !err.stopped() {
+                report(
+                    warned,
+                    format_args!("cannot connect to the system bus: {err}"),
+                );
+            }
+            return Err(err);
+        }
+    };
+    match call(owner_watch(&conn), stop).await {
+        Ok(watch) => Ok((conn, watch)),
+        Err(err) => {
+            if !err.stopped() {
+                report(warned, format_args!("cannot watch the bus owner: {err}"));
+            }
+            Err(err)
+        }
+    }
+}
+
+/// Watch the daemon's well-known name for owner changes.
+async fn owner_watch(
+    conn: &zbus::Connection,
+) -> zbus::Result<zbus::proxy::OwnerChangedStream<'static>> {
+    let proxy = PowerProfilesProxy::new(conn).await?;
+    proxy.inner().receive_owner_changed().await
+}
+
+/// Wait for the bus to report a new daemon owner, or for `RETRY` as a safety
+/// net. Returns `true` when the module is dropped meanwhile.
+async fn wait_for_owner(
+    owner_changes: &mut zbus::proxy::OwnerChangedStream<'static>,
+    stop: &async_channel::Receiver<()>,
+) -> bool {
+    tokio::select! {
+        _ = stop.recv() => true,
+        event = owner_changes.next() => {
+            debug!("power-profiles-daemon: bus owner changed while disconnected: {event:?}");
+            false
+        }
+        _ = tokio::time::sleep(RETRY) => false,
+    }
+}
+
+/// Make sure the daemon is running. `GetNameOwner` never activates a service,
+/// so when the name has no owner ask the bus to start it.
+async fn ensure_daemon(conn: &zbus::Connection) -> zbus::Result<()> {
+    let dbus = zbus::fdo::DBusProxy::new(conn).await?;
+    let name: zbus::names::BusName<'_> = SERVICE.try_into()?;
+    match dbus.get_name_owner(name).await {
+        Ok(_) => Ok(()),
+        Err(zbus::fdo::Error::NameHasNoOwner(_)) => {
+            let name: zbus::names::WellKnownName<'_> = SERVICE.try_into()?;
+            dbus.start_service_by_name(name, 0).await?;
+            Ok(())
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// One daemon session over the shared bus connection. Returns `true` when the
+/// module is being dropped.
+///
+/// A new proxy is built for every session: zbus caches a failed initial
+/// `GetAll` per proxy, which would otherwise make it fail forever.
+async fn session(
+    conn: &zbus::Connection,
+    owner_changes: &mut zbus::proxy::OwnerChangedStream<'static>,
+    state_tx: &async_channel::Sender<ProfileState>,
+    cmd_rx: &async_channel::Receiver<Cmd>,
+    stop: &async_channel::Receiver<()>,
+    warned: &mut bool,
+) -> bool {
+    // Reading a property while nobody owns the name builds a property cache
+    // whose failed `GetAll` makes zbus log a WARN on every retry, so ask the bus
+    // about the owner first and activate the service explicitly.
+    match call(ensure_daemon(conn), stop).await {
+        Ok(()) => {}
+        Err(err) if err.stopped() => return true,
+        Err(err) => {
+            report(warned, format_args!("cannot start the daemon: {err}"));
+            return false;
+        }
+    }
+
+    let proxy = match call(PowerProfilesProxy::new(conn), stop).await {
         Ok(proxy) => proxy,
+        Err(err) if err.stopped() => return true,
         Err(err) => {
             report(warned, format_args!("cannot create proxy: {err}"));
             return false;
         }
     };
 
-    let mut owner_changes = match proxy.inner().receive_owner_changed().await {
-        Ok(changes) => changes,
-        Err(err) => {
-            report(warned, format_args!("cannot watch the bus owner: {err}"));
-            return false;
-        }
-    };
     let mut active_changes = proxy.receive_active_profile_changed().await;
     let mut profile_changes = proxy.receive_profiles_changed().await;
 
-    let mut profiles = match fetch_profiles(&proxy).await {
+    let mut profiles = match call(fetch_profiles(&proxy), stop).await {
         Ok(profiles) => profiles,
+        Err(err) if err.stopped() => return true,
         Err(err) => {
             report(warned, format_args!("cannot read profiles: {err}"));
             return false;
         }
     };
-    let active = match proxy.active_profile().await {
+    let active = match call(proxy.active_profile(), stop).await {
         Ok(active) => active,
+        Err(err) if err.stopped() => return true,
         Err(err) => {
             report(
                 warned,
@@ -219,6 +337,30 @@ async fn session(
             return false;
         }
     };
+
+    // The owner watch is armed before the daemon is activated, so the
+    // `NameOwnerChanged` for its activation is already queued on
+    // `owner_changes`. Drop events that only report the owner we just read
+    // from: otherwise the first loop iteration would mistake the activation
+    // for a replacement and hide the module for `RETRY`. A real replacement
+    // while reading ends the session.
+    let owner = match call(name_owner(conn, &proxy), stop).await {
+        Ok(owner) => owner,
+        Err(err) if err.stopped() => return true,
+        Err(err) => {
+            report(warned, format_args!("cannot read the bus owner: {err}"));
+            return false;
+        }
+    };
+    while let Some(event) = poll_once(owner_changes.next()).await {
+        match event {
+            Some(Some(event_owner)) if event_owner.as_str() == owner.as_str() => {}
+            _ => {
+                debug!("power-profiles-daemon: bus owner changed while connecting");
+                return false;
+            }
+        }
+    }
 
     *warned = false;
     debug!("power-profiles-daemon: connected, active profile `{active}`");
@@ -231,14 +373,28 @@ async fn session(
             _ = stop.recv() => return true,
             cmd = cmd_rx.recv() => match cmd {
                 Ok(Cmd::Set(name)) => {
-                    if let Err(err) = proxy.set_active_profile(&name).await {
-                        warn!("power-profiles-daemon: cannot set `{name}`: {err}");
-                        // Undo the optimistic update if the daemon still reports
-                        // the old profile.
-                        if let Ok(active) = proxy.active_profile().await
-                            && state_tx.send(make_state(&profiles, &active)).await.is_err()
-                        {
-                            return true;
+                    match call(proxy.set_active_profile(&name), stop).await {
+                        Ok(()) => {}
+                        Err(err) if err.stopped() => return true,
+                        Err(err) => {
+                            warn!("power-profiles-daemon: cannot set `{name}`: {err}");
+                            // Undo the optimistic update if the daemon still reports
+                            // the old profile.
+                            match call(proxy.active_profile(), stop).await {
+                                Ok(active) => {
+                                    if state_tx
+                                        .send(make_state(&profiles, &active))
+                                        .await
+                                        .is_err()
+                                    {
+                                        return true;
+                                    }
+                                }
+                                Err(err) if err.stopped() => return true,
+                                Err(err) => debug!(
+                                    "power-profiles-daemon: cannot read the active profile: {err}"
+                                ),
+                            }
                         }
                     }
                 }
@@ -256,12 +412,13 @@ async fn session(
                     return false;
                 }
                 // A failed read keeps the last shown state; the next change retries.
-                match proxy.active_profile().await {
+                match call(proxy.active_profile(), stop).await {
                     Ok(active) => {
                         if state_tx.send(make_state(&profiles, &active)).await.is_err() {
                             return true;
                         }
                     }
+                    Err(err) if err.stopped() => return true,
                     Err(err) => debug!("power-profiles-daemon: cannot read the active profile: {err}"),
                 }
             },
@@ -269,19 +426,21 @@ async fn session(
                 if change.is_none() {
                     return false;
                 }
-                match fetch_profiles(&proxy).await {
+                match call(fetch_profiles(&proxy), stop).await {
                     Ok(list) => profiles = list,
+                    Err(err) if err.stopped() => return true,
                     Err(err) => {
                         debug!("power-profiles-daemon: cannot read profiles: {err}");
                         continue;
                     }
                 }
-                match proxy.active_profile().await {
+                match call(proxy.active_profile(), stop).await {
                     Ok(active) => {
                         if state_tx.send(make_state(&profiles, &active)).await.is_err() {
                             return true;
                         }
                     }
+                    Err(err) if err.stopped() => return true,
                     Err(err) => debug!("power-profiles-daemon: cannot read the active profile: {err}"),
                 }
             },
@@ -305,6 +464,57 @@ async fn wait_or_stop(dur: Duration, stop: &async_channel::Receiver<()>) -> bool
         _ = tokio::time::sleep(dur) => false,
         _ = stop.recv() => true,
     }
+}
+
+/// Outcome of a D-Bus call that must not outlive the module.
+enum CallError<E> {
+    /// The module was dropped while the call was in flight.
+    Stopped,
+    /// The call did not finish within [`CALL_TIMEOUT`].
+    Timeout,
+    /// The call itself failed.
+    Failed(E),
+}
+
+impl<E> CallError<E> {
+    fn stopped(&self) -> bool {
+        matches!(self, Self::Stopped)
+    }
+}
+
+impl<E: std::fmt::Display> std::fmt::Display for CallError<E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Stopped => f.write_str("the module was dropped"),
+            Self::Timeout => write!(f, "the call timed out after {} s", CALL_TIMEOUT.as_secs()),
+            Self::Failed(err) => err.fmt(f),
+        }
+    }
+}
+
+/// Await one D-Bus call without letting it outlive the module or hang forever.
+async fn call<T, E, F>(fut: F, stop: &async_channel::Receiver<()>) -> Result<T, CallError<E>>
+where
+    F: std::future::Future<Output = Result<T, E>>,
+{
+    tokio::select! {
+        _ = stop.recv() => Err(CallError::Stopped),
+        res = tokio::time::timeout(CALL_TIMEOUT, fut) => match res {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(err)) => Err(CallError::Failed(err)),
+            Err(_) => Err(CallError::Timeout),
+        },
+    }
+}
+
+/// The unique bus name that currently owns the daemon's well-known name.
+async fn name_owner(
+    conn: &zbus::Connection,
+    proxy: &PowerProfilesProxy<'_>,
+) -> zbus::fdo::Result<zbus::names::OwnedUniqueName> {
+    let dbus = zbus::fdo::DBusProxy::new(conn).await?;
+    dbus.get_name_owner(proxy.inner().destination().clone())
+        .await
 }
 
 async fn fetch_profiles(proxy: &PowerProfilesProxy<'_>) -> zbus::Result<Vec<ProfileInfo>> {
@@ -343,6 +553,28 @@ fn resolve_active(profiles: &[ProfileInfo], active: &str) -> ProfileInfo {
             platform_driver: "Unavailable".to_string(),
         },
     }
+}
+
+/// Index of the profile a click switches to.
+///
+/// An active profile that `Profiles` does not list (the deliberate
+/// `resolve_active` fallback) has no position, so a forward click starts at the
+/// first entry and a backward click at the last, instead of skipping the first
+/// entry via an accidental index of 0. `None` when there is nothing to cycle.
+fn next_profile_index(profiles: &[ProfileInfo], active: &str, button: u32) -> Option<usize> {
+    let len = profiles.len();
+    if len == 0 {
+        return None;
+    }
+    let forward = button == 1;
+    Some(
+        match profiles.iter().position(|profile| profile.name == active) {
+            Some(index) if forward => (index + 1) % len,
+            Some(index) => (index + len - 1) % len,
+            None if forward => 0,
+            None => len - 1,
+        },
+    )
 }
 
 /// Decode one `Profiles` entry, applying upstream's driver fallbacks.
@@ -516,5 +748,27 @@ mod tests {
         let parsed = parse_profiles(&raw_entries);
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].name, "balanced");
+    }
+
+    #[test]
+    fn click_cycles_around_known_active_profile() {
+        let profiles = profiles();
+        assert_eq!(next_profile_index(&profiles, "balanced", 1), Some(1));
+        assert_eq!(next_profile_index(&profiles, "performance", 1), Some(0));
+        assert_eq!(next_profile_index(&profiles, "balanced", 3), Some(1));
+        assert_eq!(next_profile_index(&profiles, "performance", 3), Some(0));
+    }
+
+    #[test]
+    fn click_from_unknown_active_profile_does_not_skip_the_first() {
+        let profiles = profiles();
+        assert_eq!(next_profile_index(&profiles, "power-saver", 1), Some(0));
+        assert_eq!(next_profile_index(&profiles, "power-saver", 3), Some(1));
+    }
+
+    #[test]
+    fn click_without_profiles_has_no_target() {
+        assert_eq!(next_profile_index(&[], "balanced", 1), None);
+        assert_eq!(next_profile_index(&[], "balanced", 3), None);
     }
 }
