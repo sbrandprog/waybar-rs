@@ -50,6 +50,72 @@ where
     }
 }
 
+/// A cancellable [`debounce`]; dropping the handle cancels a pending call and
+/// turns the returned closure into a no-op.
+pub struct Debounce {
+    pending: Rc<Cell<bool>>,
+    cancelled: Rc<Cell<bool>>,
+    source: Rc<RefCell<Option<glib::SourceId>>>,
+}
+
+impl Debounce {
+    /// Cancel a pending call. Later calls to the debounced closure are ignored.
+    pub fn cancel(&self) {
+        self.cancelled.set(true);
+        self.pending.set(false);
+        if let Some(id) = self.source.borrow_mut().take() {
+            id.remove();
+        }
+    }
+}
+
+impl Drop for Debounce {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+/// Like [`debounce`], but returns a [`Debounce`] handle that cancels the pending
+/// timeout on drop. Used by modules that must not run after they are removed.
+pub fn debounce_cancellable<F>(delay_ms: u64, f: F) -> (impl Fn(), Debounce)
+where
+    F: Fn() + 'static,
+{
+    let f = Rc::new(f);
+    let pending = Rc::new(Cell::new(false));
+    let cancelled = Rc::new(Cell::new(false));
+    let source = Rc::new(RefCell::new(None));
+    let call = {
+        let f = f.clone();
+        let pending = pending.clone();
+        let cancelled = cancelled.clone();
+        let source = source.clone();
+        move || {
+            if cancelled.get() || pending.replace(true) {
+                return;
+            }
+            let f = f.clone();
+            let pending = pending.clone();
+            let source = source.clone();
+            let callback_source = source.clone();
+            let id = glib::timeout_add_local_once(Duration::from_millis(delay_ms), move || {
+                *callback_source.borrow_mut() = None;
+                pending.set(false);
+                f();
+            });
+            *source.borrow_mut() = Some(id);
+        }
+    };
+    (
+        call,
+        Debounce {
+            pending,
+            cancelled,
+            source,
+        },
+    )
+}
+
 /// Milliseconds from `now_ms` to the next multiple of `interval_ms`.
 ///
 /// A clock that must land on whole seconds (or minutes) cannot use
@@ -168,5 +234,24 @@ mod tests {
         assert_eq!(aligned_delay(999, 1000), MIN_DELAY_MS);
         // On a boundary the full interval is used, well above the floor.
         assert_eq!(aligned_delay(0, 1000), 1000);
+    }
+
+    #[test]
+    fn cancelled_debounce_never_runs() {
+        let runs = Rc::new(Cell::new(0));
+        let (call, handle) = debounce_cancellable(10, {
+            let runs = runs.clone();
+            move || runs.set(runs.get() + 1)
+        });
+        call();
+        handle.cancel();
+        // Calls after cancellation must not schedule a new timeout either.
+        call();
+
+        let main_loop = glib::MainLoop::new(None, false);
+        let quit = main_loop.clone();
+        glib::timeout_add_local_once(Duration::from_millis(60), move || quit.quit());
+        main_loop.run();
+        assert_eq!(runs.get(), 0);
     }
 }
