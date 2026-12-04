@@ -57,6 +57,7 @@ impl Module for Mode {
             };
             loop {
                 let event = tokio::select! {
+                    biased;
                     _ = stop.recv() => break,
                     event = events.next() => event,
                 };
@@ -75,7 +76,13 @@ impl Module for Mode {
                         let _ = tx.send(mode).await;
                     }
                     Ok(_) => {}
-                    Err(err) => warn!("sway/mode: event error: {err}"),
+                    Err(err) => {
+                        if crate::sway::is_fatal_ipc_error(&err) {
+                            warn!("sway/mode: event stream failed, stopping: {err}");
+                            break;
+                        }
+                        warn!("sway/mode: event error: {err}");
+                    }
                 }
             }
         });

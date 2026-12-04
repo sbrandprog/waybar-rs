@@ -696,14 +696,16 @@ async fn next_event_or_stop(events: &mut EventStream, stop: &async_channel::Rece
     let stopped = stop.recv();
     let mut stopped = pin!(stopped);
     poll_fn(|cx| {
+        // Teardown must win even when the event stream is permanently ready
+        // (a dead socket yields `Err` on every poll).
+        if stopped.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Wake::Stop);
+        }
         if let Poll::Ready(event) = event.as_mut().poll(cx) {
             return Poll::Ready(match event {
                 Some(event) => Wake::Event(event),
                 None => Wake::Stop,
             });
-        }
-        if stopped.as_mut().poll(cx).is_ready() {
-            return Poll::Ready(Wake::Stop);
         }
         Poll::Pending
     })
@@ -748,7 +750,13 @@ async fn event_worker(
     loop {
         match next_event_or_stop(&mut events, &stop).await {
             Wake::Event(Ok(_)) => refresh(&mut tree_conn, &parsed, &output_name, &tx).await,
-            Wake::Event(Err(err)) => warn!("sway/workspaces: event error: {err}"),
+            Wake::Event(Err(err)) => {
+                if crate::sway::is_fatal_ipc_error(&err) {
+                    warn!("sway/workspaces: event stream failed, stopping: {err}");
+                    break;
+                }
+                warn!("sway/workspaces: event error: {err}");
+            }
             Wake::Stop => break,
         }
     }
