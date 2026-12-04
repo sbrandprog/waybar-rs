@@ -17,8 +17,11 @@
 //! is corrected within one interval.
 
 use std::cell::RefCell;
+use std::future::{Future, poll_fn};
 use std::path::Path;
+use std::pin::pin;
 use std::rc::Rc;
+use std::task::Poll;
 
 use gtk::glib;
 use gtk::prelude::*;
@@ -57,10 +60,15 @@ struct Backlight {
     inner: LabelModule,
     cmd_tx: async_channel::Sender<Cmd>,
     cmd_rx: RefCell<Option<async_channel::Receiver<Cmd>>>,
+    /// Signals the worker to stop on `Drop`.
+    stop_tx: async_channel::Sender<()>,
+    stop_rx: RefCell<Option<async_channel::Receiver<()>>>,
     /// The `backlight` monitor; dropping it stops the udev thread.
     subscription: RefCell<Option<udev::Subscription>>,
     /// The periodic refresh; stopped in `Drop`.
     timer: RefCell<Option<glib::SourceId>>,
+    /// Cancels a pending hotplug refresh when the module is dropped.
+    debounce: RefCell<Option<timer::Debounce>>,
 }
 
 impl Drop for Backlight {
@@ -68,6 +76,11 @@ impl Drop for Backlight {
         if let Some(id) = self.timer.borrow_mut().take() {
             id.remove();
         }
+        // The detached widget can still hold a `cmd_tx` clone in its scroll
+        // controller, so closing the channel is not enough: signal the worker
+        // explicitly, or it would keep the widget (and its refresh handler)
+        // alive through the cycle described in AGENTS.md §10.
+        let _ = self.stop_tx.try_send(());
     }
 }
 
@@ -86,9 +99,12 @@ impl Module for Backlight {
 
         // Writes go through a worker; it reports back after a change so the
         // label refreshes immediately instead of waiting for the next tick.
-        if let Some(cmd_rx) = self.cmd_rx.borrow_mut().take() {
+        if let (Some(cmd_rx), Some(stop_rx)) = (
+            self.cmd_rx.borrow_mut().take(),
+            self.stop_rx.borrow_mut().take(),
+        ) {
             let (refresh_tx, refresh_rx) = bridge::channel::<()>();
-            bridge::spawn(worker(cmd_rx, refresh_tx));
+            bridge::spawn(worker(cmd_rx, stop_rx, refresh_tx));
             let refresh_inner = inner.clone();
             let refresh_cache = cache.clone();
             bridge::on_main(refresh_rx, move |_| {
@@ -154,7 +170,7 @@ impl Module for Backlight {
         // away so a held hotkey steps smoothly; a hotplug burst is coalesced and
         // triggers a full rescan, since one hotplug can produce several events.
         if let Some(subscription) = udev::watch(&["backlight"]) {
-            let hotplug = timer::debounce(150, {
+            let (hotplug, debounce) = timer::debounce_cancellable(150, {
                 let full = full.clone();
                 move || full()
             });
@@ -166,6 +182,7 @@ impl Module for Backlight {
                 }
             });
             *self.subscription.borrow_mut() = Some(subscription);
+            *self.debounce.borrow_mut() = Some(debounce);
         }
 
         match inner.interval_secs(2) {
@@ -268,16 +285,20 @@ fn resolve_device(preferred: &str, cache: &mut Option<BacklightDevice>) -> Optio
 /// Each `Step` is a full read-modify-write: the current `brightness` is read
 /// after the previous write has returned, so consecutive commands advance by
 /// exactly one step instead of racing each other.
-async fn worker(cmd_rx: async_channel::Receiver<Cmd>, refresh_tx: async_channel::Sender<()>) {
+async fn worker(
+    cmd_rx: async_channel::Receiver<Cmd>,
+    stop_rx: async_channel::Receiver<()>,
+    refresh_tx: async_channel::Sender<()>,
+) {
     let mut session: Option<LoginSessionProxy<'static>> = None;
     let mut cache: Option<BacklightDevice> = None;
 
-    while let Ok(Cmd::Step {
+    while let Some(Cmd::Step {
         preferred,
         step,
         min,
         increase,
-    }) = cmd_rx.recv().await
+    }) = next_cmd(&cmd_rx, &stop_rx).await
     {
         // Read the value only once the previous `SetBrightness` has returned.
         let Some(device) = resolve_device(&preferred, &mut cache) else {
@@ -309,7 +330,8 @@ async fn worker(cmd_rx: async_channel::Receiver<Cmd>, refresh_tx: async_channel:
             continue;
         };
 
-        match proxy.set_brightness("backlight", &device.name, value).await {
+        let result = proxy.set_brightness("backlight", &device.name, value).await;
+        match result {
             Ok(()) => {
                 let _ = refresh_tx.send(()).await;
             }
@@ -318,9 +340,39 @@ async fn worker(cmd_rx: async_channel::Receiver<Cmd>, refresh_tx: async_channel:
                     "backlight: SetBrightness({}, {value}) failed: {err}",
                     device.name
                 );
+                // zbus never reconnects by itself, and a session path can stop
+                // existing (logind/D-Bus restart, logout + login). Drop the
+                // proxy so the next step builds a fresh connection and session
+                // instead of retrying a dead one forever.
+                session = None;
             }
         }
     }
+}
+
+/// The next command, or `None` once the module is dropped.
+///
+/// Races the command channel with the stop signal, because a `cmd_tx` clone
+/// lives inside the scroll controller of the (possibly detached) widget and
+/// would keep the channel open after teardown.
+async fn next_cmd(
+    cmd_rx: &async_channel::Receiver<Cmd>,
+    stop_rx: &async_channel::Receiver<()>,
+) -> Option<Cmd> {
+    let cmd = cmd_rx.recv();
+    let mut cmd = pin!(cmd);
+    let stopped = stop_rx.recv();
+    let mut stopped = pin!(stopped);
+    poll_fn(|cx| {
+        if let Poll::Ready(result) = cmd.as_mut().poll(cx) {
+            return Poll::Ready(result.ok());
+        }
+        if stopped.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(None);
+        }
+        Poll::Pending
+    })
+    .await
 }
 
 #[zbus::proxy(
@@ -363,12 +415,16 @@ async fn connect_session() -> zbus::Result<LoginSessionProxy<'static>> {
 pub fn register(reg: &mut Registry) {
     reg.register("backlight", |init: &ModuleInit| {
         let (cmd_tx, cmd_rx) = bridge::channel::<Cmd>();
+        let (stop_tx, stop_rx) = bridge::channel::<()>();
         Ok(Box::new(Backlight {
             inner: LabelModule::new("backlight", &init.id, &init.config).with_context(&init.name),
             cmd_tx,
             cmd_rx: RefCell::new(Some(cmd_rx)),
+            stop_tx,
+            stop_rx: RefCell::new(Some(stop_rx)),
             subscription: RefCell::new(None),
             timer: RefCell::new(None),
+            debounce: RefCell::new(None),
         }))
     });
 }
