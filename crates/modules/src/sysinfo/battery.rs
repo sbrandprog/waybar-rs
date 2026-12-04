@@ -129,6 +129,7 @@ pub fn aggregate(batteries: &[PowerSupply], adapter_plugged: bool) -> BatteryInf
     let mut power = 0u64;
     let mut power_present = false;
     let mut status = "Unknown".to_string();
+    let mut status_seen = false;
     let mut cycles = 0u16;
     let mut health = 0.0f32;
     let mut time_to_empty = 0u64;
@@ -156,10 +157,15 @@ pub fn aggregate(batteries: &[PowerSupply], adapter_plugged: bool) -> BatteryInf
             power += v;
             power_present = true;
         }
+        // Keep the worst status: `status_gt(a, b)` is true when `a` is worse
+        // than `b`. The initial `"Unknown"` is only a placeholder, so
+        // `status_seen` lets the first reported status win; later ones replace
+        // it only when they are worse.
         if let Some(s) = &battery.status
-            && status_gt(&status, s)
+            && (!status_seen || status_gt(s, &status))
         {
             status = s.clone();
+            status_seen = true;
         }
         if let Some(c) = battery.cycle_count {
             cycles = cycles.max(c.min(u16::MAX as u64) as u16);
@@ -331,6 +337,40 @@ mod tests {
         assert!(status_gt("Not charging", "Discharging"));
         assert!(status_gt("Discharging", "Charging"));
         assert!(!status_gt("Charging", "Discharging"));
+    }
+
+    #[test]
+    fn aggregate_keeps_the_worst_status() {
+        let discharging = battery(60, "Discharging", 30, 50, 60);
+        let charging = battery(90, "Charging", 45, 50, 60);
+
+        // Order must not matter: one discharging battery is worse than one
+        // charging battery, so the module must not report `Charging`.
+        assert_eq!(
+            aggregate(&[discharging.clone(), charging.clone()], false).status,
+            "Discharging"
+        );
+        assert_eq!(
+            aggregate(&[charging.clone(), discharging.clone()], false).status,
+            "Discharging"
+        );
+
+        // The adapter only promotes a discharging/not-charging aggregate.
+        assert_eq!(
+            aggregate(&[discharging, charging.clone()], true).status,
+            "Plugged"
+        );
+
+        // An explicit `Unknown` is the worst status and stays.
+        let unknown = battery(50, "Unknown", 25, 50, 60);
+        assert_eq!(aggregate(&[unknown, charging], false).status, "Unknown");
+    }
+
+    #[test]
+    fn aggregate_without_status_reports_unknown() {
+        let mut b = battery(50, "Charging", 25, 50, 60);
+        b.status = None;
+        assert_eq!(aggregate(&[b], false).status, "Unknown");
     }
 
     #[test]

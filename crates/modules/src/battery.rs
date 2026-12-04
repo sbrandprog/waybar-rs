@@ -27,6 +27,8 @@ struct Battery {
     subscription: RefCell<Option<udev::Subscription>>,
     /// The periodic refresh; stopped in `Drop`.
     timer: RefCell<Option<glib::SourceId>>,
+    /// Cancels a pending uevent refresh when the module is dropped.
+    debounce: RefCell<Option<timer::Debounce>>,
 }
 
 impl Drop for Battery {
@@ -63,12 +65,13 @@ impl Module for Battery {
         // for the next tick. The timer stays the source of truth, because
         // uevents do not carry the values and not every driver emits one.
         if let Some(subscription) = udev::watch(&["power_supply"]) {
-            let refresh = timer::debounce(150, {
+            let (refresh, debounce) = timer::debounce_cancellable(150, {
                 let update = update.clone();
                 move || update()
             });
             bridge::on_main(subscription.receiver(), move |_| refresh());
             *self.subscription.borrow_mut() = Some(subscription);
+            *self.debounce.borrow_mut() = Some(debounce);
         }
 
         match inner.interval_secs(60) {
@@ -276,6 +279,7 @@ pub fn register(reg: &mut Registry) {
             window: init.window.clone(),
             subscription: RefCell::new(None),
             timer: RefCell::new(None),
+            debounce: RefCell::new(None),
         }))
     });
 }
