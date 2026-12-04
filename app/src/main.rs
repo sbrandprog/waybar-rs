@@ -203,8 +203,13 @@ impl Args {
                          -c, --config <FILE>  Path to the config file (default: $XDG_CONFIG_HOME/waybar/config.jsonc)\n  \
                          -s, --style  <FILE>  Path to the style file  (default: $XDG_CONFIG_HOME/waybar/style.css)\n  \
                          --non-unique         Run as an independent instance (no single-instance activation)\n  \
+                         -v, --version        Print version and exit\n  \
                          -h, --help           Print help"
                     );
+                    std::process::exit(0);
+                }
+                "-v" | "--version" => {
+                    println!("waybar-rs {}", env!("CARGO_PKG_VERSION"));
                     std::process::exit(0);
                 }
                 other => tracing::warn!("ignoring unknown argument `{other}`"),
