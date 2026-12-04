@@ -72,3 +72,11 @@ When bumping the crate:
 3. Keep `name`/`version` in `Cargo.toml` in sync with the `[patch]` expectation.
 4. Re-run `cargo test -p system-tray`, then the tray repro (start/close a tray
    app) at the default log level and confirm there is no `WARN`/`ERROR` burst.
+
+9. `LayoutUpdated(parent)` replies are merged into the cached menu tree instead
+   of replacing it. `GetLayout(parent)` returns only that node's children and
+   `TrayMenu` drops the node id, so the old `update_menu` replaced an item's
+   root menu with a submenu's entries whenever an application answered
+   `aboutToShow` for a submenu (which waybar-rs pings eagerly to populate lazy
+   menus). `update_submenu` finds the item by id and swaps only its children;
+   unknown parents are ignored. Covered by tests in `src/data.rs`.

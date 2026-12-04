@@ -688,7 +688,10 @@ impl Client {
 
                     let menu = TrayMenu::try_from(menu)?;
 
-                    items.update_menu(&destination, &menu);
+                    // waybar-rs patch: a `LayoutUpdated` may name a submenu, so
+                    // merge the reply into the cached tree instead of replacing
+                    // the root menu with the submenu's children.
+                    items.update_submenu(&destination, layout_parent, &menu);
 
                     debug!("sending new menu for '{destination}'");
                     trace!("new menu for '{destination}': {menu:?}");
