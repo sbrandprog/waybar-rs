@@ -84,19 +84,22 @@ struct PwState {
     /// `node.name` of every node global, keyed by global id.
     node_names: HashMap<u32, String>,
     default_sink: Option<String>,
-    metadata: Option<Metadata>,
+    // Listeners are declared before the proxies they hook: fields drop in
+    // declaration order, and `pw_proxy_destroy` may free a proxy the server
+    // already removed synchronously, so the hook must be removed first.
     metadata_listener: Option<MetadataListener>,
+    metadata: Option<Metadata>,
     metadata_id: Option<u32>,
     sink_id: Option<u32>,
-    sink: Option<Node>,
     sink_listener: Option<NodeListener>,
+    sink: Option<Node>,
     /// The sink node's own `Props` (software volume/mute).
     node_props: pw::Props,
     /// The sink device's active `Route` props (hardware volume/mute).
     route_props: pw::Props,
     device_id: Option<u32>,
-    device: Option<Rc<Device>>,
     device_listener: Option<DeviceListener>,
+    device: Option<Rc<Device>>,
     /// The node's `card.profile.device`: the device number to match a `Route`
     /// against. It is the route's `device`, not its `index`.
     profile_device: Option<i32>,
@@ -552,15 +555,15 @@ fn on_default_sink(state: &Rc<RefCell<PwState>>, registry: &RegistryRc, value: O
 /// Drop the bound sink and everything read from it.
 fn clear_sink(state: &mut PwState) {
     state.sink_id = None;
-    state.sink = None;
     state.sink_listener = None;
+    state.sink = None;
     state.node_props = pw::Props::default();
     state.node_nick.clear();
     state.node_desc.clear();
     state.node_name.clear();
     state.device_id = None;
-    state.device = None;
     state.device_listener = None;
+    state.device = None;
     state.profile_device = None;
     state.route_index = None;
     state.route_device = None;
@@ -795,8 +798,8 @@ fn on_global_remove(state: &Rc<RefCell<PwState>>, id: u32) {
         let mut changed = false;
         if state.device_id == Some(id) {
             state.device_id = None;
-            state.device = None;
             state.device_listener = None;
+            state.device = None;
             // The route cannot be read without the device.
             state.profile_device = None;
             state.route_index = None;
@@ -810,8 +813,8 @@ fn on_global_remove(state: &Rc<RefCell<PwState>>, id: u32) {
         }
         if state.metadata_id == Some(id) {
             state.metadata_id = None;
-            state.metadata = None;
             state.metadata_listener = None;
+            state.metadata = None;
         }
         changed
     };
