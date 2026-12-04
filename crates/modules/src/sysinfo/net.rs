@@ -27,8 +27,9 @@ pub fn parse_netdev(content: &str, ifname: &str) -> Option<(u64, u64)> {
 
 /// The default route (interface, gateway) from `/proc/net/route`.
 ///
-/// Picks the entry with destination `0.0.0.0`, a non-zero gateway and the
-/// lowest metric, matching the interface upstream selects from netlink.
+/// Picks the entry with destination `0.0.0.0` and mask `0.0.0.0`, the `RTF_UP`
+/// flag, a non-zero gateway and the lowest metric, matching the interface
+/// upstream selects from netlink.
 pub fn parse_default_route(content: &str) -> Option<(String, String)> {
     let mut best: Option<(u32, String, String)> = None;
     for line in content.lines().skip(1) {
@@ -36,8 +37,17 @@ pub fn parse_default_route(content: &str) -> Option<(String, String)> {
         if fields.len() < 8 {
             continue;
         }
-        let (iface, destination, gateway, metric) = (fields[0], fields[1], fields[2], fields[6]);
-        if destination != "00000000" || gateway == "00000000" {
+        let (iface, destination, gateway, flags, metric, mask) = (
+            fields[0], fields[1], fields[2], fields[3], fields[6], fields[7],
+        );
+        if destination != "00000000" || gateway == "00000000" || mask != "00000000" {
+            continue;
+        }
+        let Ok(flags) = u32::from_str_radix(flags, 16) else {
+            continue;
+        };
+        // RTF_UP: ignore routes that are present but not usable.
+        if flags & 0x1 == 0 {
             continue;
         }
         let Ok(metric) = metric.parse::<u32>() else {
@@ -147,6 +157,44 @@ Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tI
 wlan0\t0000A8C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0
 ";
         assert_eq!(parse_default_route(content), None);
+    }
+
+    #[test]
+    fn default_route_ignores_vpn_mask() {
+        let header =
+            "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n";
+        let route = "wlan0\t00000000\t0100A8C0\t0003\t0\t0\t600\t00000000\t0\t0\t0\n";
+        let vpn = "tun0\t00000000\t0200A8C0\t0001\t0\t0\t0\t00000080\t0\t0\t0\n";
+        let expected = Some(("wlan0".to_string(), "192.168.0.1".to_string()));
+
+        // The VPN split route must not win regardless of its position.
+        assert_eq!(
+            parse_default_route(&format!("{header}{vpn}{route}")),
+            expected
+        );
+        assert_eq!(
+            parse_default_route(&format!("{header}{route}{vpn}")),
+            expected
+        );
+    }
+
+    #[test]
+    fn default_route_requires_up_flag() {
+        let header =
+            "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n";
+        let route = "wlan0\t00000000\t0100A8C0\t0003\t0\t0\t600\t00000000\t0\t0\t0\n";
+        let down = "tun0\t00000000\t0200A8C0\t0002\t0\t0\t0\t00000000\t0\t0\t0\n";
+        let expected = Some(("wlan0".to_string(), "192.168.0.1".to_string()));
+
+        // A route without RTF_UP must not win regardless of its position.
+        assert_eq!(
+            parse_default_route(&format!("{header}{down}{route}")),
+            expected
+        );
+        assert_eq!(
+            parse_default_route(&format!("{header}{route}{down}")),
+            expected
+        );
     }
 
     #[test]
