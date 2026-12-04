@@ -99,9 +99,14 @@ struct NodeInfo {
 
 /// A bound node on the PipeWire thread (the proxy and its listener are kept
 /// alive here for as long as the node exists).
+///
+/// Drop order matters: the listener is declared before the proxy, so it is
+/// unhooked before `pw_proxy_destroy` frees the proxy (libpipewire frees a
+/// proxy that the server already removed synchronously, and removing a hook
+/// afterwards would write into freed memory).
 struct Bound {
-    _node: Node,
     _listener: NodeListener,
+    _node: Node,
     info: NodeInfo,
 }
 
@@ -226,8 +231,8 @@ fn on_global(
     state.borrow_mut().insert(
         id,
         Bound {
-            _node: node,
             _listener: listener,
+            _node: node,
             info: NodeInfo {
                 kind,
                 running: false,
