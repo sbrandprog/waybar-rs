@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/core", "crates/modules", "app"]
+# Vendored dependency: not a workspace member, but it keeps its own tests.
+exclude = ["vendor/system-tray"]
 
 [profile.release]
 lto = true

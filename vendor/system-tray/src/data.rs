@@ -79,6 +79,36 @@ impl TrayItemMap {
         }
     }
 
+    /// waybar-rs patch: merge a `LayoutUpdated(parent != 0)` reply into the
+    /// cached root menu instead of replacing it.
+    ///
+    /// `GetLayout(parent)` returns only the subtree, and `TrayMenu` keeps only
+    /// that node's children, so replacing the root cache would turn a submenu
+    /// into the item's root menu. Pinging submenus for `aboutToShow` relies on
+    /// this merge.
+    pub(crate) fn update_submenu(&self, dest: &str, parent: i32, menu: &TrayMenu) {
+        cfg_if::cfg_if! {
+            if #[cfg(feature = "data")] {
+                if parent == 0 {
+                    self.update_menu(dest, menu);
+                    return;
+                }
+                let mut lock = self.inner.lock().expect("should get lock");
+                let Some((_, Some(root))) = lock.get_mut(dest) else {
+                    tracing::debug!("could not find item in state");
+                    return;
+                };
+                if !replace_submenu(&mut root.submenus, parent, &menu.submenus) {
+                    // An unknown parent would corrupt the root if applied.
+                    tracing::debug!("no submenu with id {parent} in state");
+                }
+            }else {
+                let _ = (menu, parent);
+                let _ = dest;
+            }
+        }
+    }
+
     #[cfg(feature = "data")]
     pub(crate) fn apply_update_event(&self, dest: &str, event: &UpdateEvent) {
         if let Some((item, menu)) = self
@@ -147,5 +177,60 @@ fn apply_menu_item_diff(menu_item: &mut MenuItem, update: &MenuItemUpdate) {
     }
     if let Some(disposition) = update.disposition {
         menu_item.disposition = disposition;
+    }
+}
+
+/// waybar-rs patch: replace the children of the menu item `parent`, searching
+/// recursively. Returns `false` when no such item exists.
+#[cfg(feature = "data")]
+fn replace_submenu(items: &mut [MenuItem], parent: i32, submenus: &[MenuItem]) -> bool {
+    for item in items {
+        if item.id == parent {
+            item.submenu = submenus.to_vec();
+            return true;
+        }
+        if replace_submenu(&mut item.submenu, parent, submenus) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(all(test, feature = "data"))]
+mod tests {
+    use super::replace_submenu;
+    use crate::menu::MenuItem;
+
+    fn item(id: i32, child_id: Option<i32>) -> MenuItem {
+        MenuItem {
+            id,
+            submenu: child_id
+                .map(|child| vec![MenuItem { id: child, ..Default::default() }])
+                .unwrap_or_default(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn replaces_a_nested_submenu_and_keeps_the_root() {
+        let mut root = vec![item(1, None), item(2, Some(3))];
+        let replacement = vec![MenuItem {
+            id: 9,
+            ..Default::default()
+        }];
+
+        assert!(replace_submenu(&mut root, 2, &replacement));
+        assert_eq!(root.len(), 2);
+        assert_eq!(root[0].id, 1);
+        assert_eq!(root[1].id, 2);
+        assert_eq!(root[1].submenu.len(), 1);
+        assert_eq!(root[1].submenu[0].id, 9);
+    }
+
+    #[test]
+    fn rejects_an_unknown_parent() {
+        let mut root = vec![item(1, None)];
+        assert!(!replace_submenu(&mut root, 42, &[]));
+        assert_eq!(root.len(), 1);
     }
 }
