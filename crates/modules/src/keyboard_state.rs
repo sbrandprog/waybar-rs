@@ -358,11 +358,17 @@ fn device_thread(
                 revents: 0,
             })
             .collect();
-        let ready = if poll_fds.is_empty() {
-            0
-        } else {
+        let ready = {
             let watched = poll_fds.len() as libc::nfds_t;
-            let ready = unsafe { libc::poll(poll_fds.as_mut_ptr(), watched, COMMAND_POLL_MS) };
+            // An empty watch set is still a valid way to sleep: `poll(NULL, 0,
+            // timeout)` just waits, so a machine with no lock-capable device
+            // (missing `input` permission) does not spin this thread.
+            let ptr = if poll_fds.is_empty() {
+                std::ptr::null_mut()
+            } else {
+                poll_fds.as_mut_ptr()
+            };
+            let ready = unsafe { libc::poll(ptr, watched, COMMAND_POLL_MS) };
             if ready < 0 {
                 let err = std::io::Error::last_os_error();
                 if err.raw_os_error() == Some(libc::EINTR) {
@@ -386,8 +392,9 @@ fn device_thread(
                         // `poll` report it on every turn.
                         Err(()) => gone.push(index),
                     }
-                } else {
-                    // POLLERR/POLLHUP: same thing.
+                } else if poll_fd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+                    // A real error/hangup. `revents == 0` just means "not
+                    // ready in this round", so an idle device must be kept.
                     gone.push(index);
                 }
             }
