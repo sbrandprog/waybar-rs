@@ -13,8 +13,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use futures_lite::StreamExt;
-use nmrs::{ActiveConnection, Device, DeviceState, NetworkManager};
+use nmrs::{ActiveConnection, Device, DeviceState, MonitorHandle, NetworkManager};
 use serde_json::Value;
 use tracing::{debug, warn};
 
@@ -185,11 +184,15 @@ async fn worker(
     loop {
         match NetworkManager::new().await {
             Ok(nm) => {
-                warned = false;
-                if run_session(&nm, &parsed, &mut bandwidth, &tx, &stop).await {
+                if run_session(&nm, &parsed, &mut bandwidth, &tx, &stop, &mut warned).await {
                     return;
                 }
-                warn!("network: NetworkManager session ended, reconnecting");
+                if warned {
+                    debug!("network: NetworkManager session ended, reconnecting");
+                } else {
+                    warned = true;
+                    warn!("network: NetworkManager session ended, reconnecting");
+                }
             }
             Err(err) if warned => debug!("network: cannot connect to NetworkManager: {err}"),
             Err(err) => {
@@ -210,32 +213,72 @@ async fn run_session(
     bandwidth: &mut Bandwidth,
     tx: &async_channel::Sender<NetState>,
     stop: &async_channel::Receiver<()>,
+    warned: &mut bool,
 ) -> bool {
     refresh(nm, parsed, bandwidth, true, tx).await;
 
-    let mut events = match nm.network_events().await {
-        Ok(events) => events,
+    let (event_tx, event_rx) = async_channel::bounded::<()>(1);
+    let network_tx = event_tx.clone();
+    let network = match nm
+        .monitor_network_changes(move || {
+            let _ = network_tx.try_send(());
+        })
+        .await
+    {
+        Ok(handle) => handle,
         Err(err) => {
-            warn!("network: cannot subscribe to NetworkManager events: {err}");
+            if *warned {
+                debug!("network: cannot subscribe to NetworkManager events: {err}");
+            } else {
+                *warned = true;
+                warn!("network: cannot subscribe to NetworkManager events: {err}");
+            }
             return false;
         }
     };
+    let device = match nm
+        .monitor_device_changes(move || {
+            let _ = event_tx.try_send(());
+        })
+        .await
+    {
+        Ok(handle) => handle,
+        Err(err) => {
+            network.shutdown();
+            if *warned {
+                debug!("network: cannot subscribe to NetworkManager events: {err}");
+            } else {
+                *warned = true;
+                warn!("network: cannot subscribe to NetworkManager events: {err}");
+            }
+            return false;
+        }
+    };
+    let monitors: [MonitorHandle; 2] = [network, device];
+    *warned = false;
+
     let mut ticker = tokio::time::interval(Duration::from_secs(parsed.interval));
     ticker.tick().await;
 
-    loop {
+    let stopped = loop {
         tokio::select! {
-            _ = stop.recv() => return true,
-            item = events.next() => match item {
-                Some(Ok(_)) => refresh(nm, parsed, bandwidth, false, tx).await,
-                Some(Err(err)) => debug!("network: event error: {err}"),
-                None => return false,
+            _ = stop.recv() => break true,
+            item = event_rx.recv() => match item {
+                Ok(()) => refresh(nm, parsed, bandwidth, false, tx).await,
+                Err(_) => break false,
             },
             _ = ticker.tick() => {
                 refresh(nm, parsed, bandwidth, true, tx).await;
             }
         }
+    };
+
+    for monitor in monitors {
+        if let Err(err) = monitor.stop().await {
+            debug!("network: monitor shutdown failed: {err}");
+        }
     }
+    stopped
 }
 
 async fn wait_or_stop(dur: Duration, stop: &async_channel::Receiver<()>) -> bool {
