@@ -381,7 +381,10 @@ fn apply(ui: &Rc<RefCell<TrayUi>>, key: &str, item: &StatusNotifierItem) {
 
     let mut ui = ui.borrow_mut();
 
-    if let Some(path) = &item.icon_theme_path {
+    if let Some(path) = &item.icon_theme_path
+        && !path.is_empty()
+        && std::path::Path::new(path).is_absolute()
+    {
         // Process-wide: a bar recreated on hotplug must not add the same path
         // to the display theme again (see `REGISTERED_ICON_PATHS`). Record it
         // only once the theme exists: with no display the path was never added
@@ -512,7 +515,7 @@ fn apply_icon(image: &gtk::Image, item: &StatusNotifierItem, size: i32) {
         }
     }
     if let Some(pixmaps) = &item.icon_pixmap
-        && let Some(texture) = pixmap_texture(pixmaps)
+        && let Some(texture) = pixmap_texture(pixmaps, size)
     {
         trace!(
             "tray: `{}` icon from pixmap ({}x{})",
@@ -576,8 +579,10 @@ fn file_texture(name: &str, size: i32) -> Option<gtk::gdk::Texture> {
     Some(gtk::gdk::Texture::for_pixbuf(&pixbuf))
 }
 
-/// Convert the largest ARGB pixmap (network byte order) into an RGBA texture.
-fn pixmap_texture(pixmaps: &[IconPixmap]) -> Option<gtk::gdk::MemoryTexture> {
+/// Convert the largest ARGB pixmap (network byte order) into an RGBA texture,
+/// scaled to `size` logical pixels. `GtkImage` ignores `pixel-size` for
+/// paintables, so a raw pixmap would otherwise be shown at its native size.
+fn pixmap_texture(pixmaps: &[IconPixmap], size: i32) -> Option<gtk::gdk::Texture> {
     let best = pixmaps
         .iter()
         .max_by_key(|pixmap| pixmap.width.saturating_mul(pixmap.height))?;
@@ -599,13 +604,24 @@ fn pixmap_texture(pixmaps: &[IconPixmap]) -> Option<gtk::gdk::MemoryTexture> {
         pixel[3] = alpha;
     }
     let bytes = gtk::glib::Bytes::from_owned(rgba);
-    Some(gtk::gdk::MemoryTexture::new(
+    let pixbuf = gtk::gdk_pixbuf::Pixbuf::from_bytes(
+        &bytes,
+        gtk::gdk_pixbuf::Colorspace::Rgb,
+        true,
+        8,
         width,
         height,
-        gtk::gdk::MemoryFormat::R8g8b8a8,
-        &bytes,
-        width as usize * 4,
-    ))
+        width * 4,
+    );
+    let size = size.max(1);
+    let pixbuf = if height == size {
+        pixbuf
+    } else {
+        let scale = size as f64 / height as f64;
+        let scaled_width = ((width as f64 * scale).round() as i32).max(1);
+        pixbuf.scale_simple(scaled_width, size, gtk::gdk_pixbuf::InterpType::Bilinear)?
+    };
+    Some(gtk::gdk::Texture::for_pixbuf(&pixbuf))
 }
 
 // --- clicks and menus ---------------------------------------------------
