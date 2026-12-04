@@ -22,7 +22,10 @@ pub struct ResumeHandle {
 
 impl Drop for ResumeHandle {
     fn drop(&mut self) {
-        REGISTRY.with_borrow_mut(|reg| reg.remove(self.slot));
+        // A module may be dropped from the app's own thread-local teardown,
+        // i.e. after this registry has already been destroyed (see AGENTS.md
+        // §10), so a failed lookup must not panic here.
+        let _ = REGISTRY.try_with(|reg| reg.borrow_mut().remove(self.slot));
     }
 }
 
