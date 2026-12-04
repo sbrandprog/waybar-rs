@@ -126,6 +126,7 @@ async fn worker(
 
     loop {
         let event = tokio::select! {
+            biased;
             _ = stop.recv() => return,
             event = events.next() => event,
         };
@@ -135,6 +136,10 @@ async fn worker(
         let event = match event {
             Ok(event) => event,
             Err(err) => {
+                if crate::sway::is_fatal_ipc_error(&err) {
+                    warn!("sway/language: event stream failed, stopping: {err}");
+                    return;
+                }
                 warn!("sway/language: event error: {err}");
                 continue;
             }

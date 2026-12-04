@@ -6,7 +6,7 @@
 //! `rxkb_layout_next`, so no borrowed lifetimes escape this module.
 
 use std::collections::HashMap;
-use std::ffi::{CStr, c_char, c_int};
+use std::ffi::{CStr, c_char};
 
 #[repr(C)]
 struct RxkbContext {
@@ -21,8 +21,8 @@ struct RxkbLayout {
 #[link(name = "xkbregistry")]
 unsafe extern "C" {
     fn rxkb_context_new(flags: u32) -> *mut RxkbContext;
-    fn rxkb_context_parse_default_ruleset(ctx: *mut RxkbContext) -> c_int;
-    fn rxkb_context_unref(ctx: *mut RxkbContext);
+    fn rxkb_context_parse_default_ruleset(ctx: *mut RxkbContext) -> bool;
+    fn rxkb_context_unref(ctx: *mut RxkbContext) -> *mut RxkbContext;
     fn rxkb_layout_first(ctx: *mut RxkbContext) -> *mut RxkbLayout;
     fn rxkb_layout_next(layout: *mut RxkbLayout) -> *mut RxkbLayout;
     fn rxkb_layout_get_name(layout: *mut RxkbLayout) -> *const c_char;
@@ -69,8 +69,8 @@ impl Context {
             if ctx.is_null() {
                 return None;
             }
-            if rxkb_context_parse_default_ruleset(ctx) == 0 {
-                rxkb_context_unref(ctx);
+            if !rxkb_context_parse_default_ruleset(ctx) {
+                let _ = rxkb_context_unref(ctx);
                 return None;
             }
             Some(Context { ctx })
