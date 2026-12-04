@@ -74,7 +74,7 @@ impl Module for Custom {
 
     fn start(&self) {
         let config = self.inner.config().clone();
-        let (tx, rx) = bridge::channel::<Output>();
+        let (tx, rx) = async_channel::bounded::<Output>(1);
         let refresh_rx = self.refresh_rx.borrow_mut().take();
         let stop_rx = self.stop_rx.borrow_mut().take();
         let pgid = Arc::clone(&self.pgid);
@@ -148,6 +148,14 @@ impl Drop for Custom {
 
 // --- workers ------------------------------------------------------------
 
+/// Forward an output to the GUI without letting a fast script outrun it.
+///
+/// The channel is bounded to one item and `force_send` evicts the stale value,
+/// so the module always renders the freshest line and memory stays flat.
+fn publish(tx: &async_channel::Sender<Output>, output: Output) {
+    let _ = tx.force_send(output);
+}
+
 async fn worker(
     config: Value,
     output_name: String,
@@ -180,7 +188,7 @@ async fn worker(
                 break;
             }
             let output = run_once(&config, &output_name, &pgid, &stop).await;
-            let _ = tx.send(output).await;
+            publish(&tx, output);
             match (&mut refresh, once) {
                 (Some(rx), true) => {
                     tokio::select! {
@@ -235,17 +243,18 @@ async fn worker(
                     break;
                 }
                 let output = run_once(&config, &output_name, &pgid, &stop).await;
-                let _ = tx.send(output).await;
+                publish(&tx, output);
             }
         }
         Mode::None => {
             // Nothing to run: hide the module.
-            let _ = tx
-                .send(Output {
+            publish(
+                &tx,
+                Output {
                     exit_code: 1,
                     out: String::new(),
-                })
-                .await;
+                },
+            );
         }
     }
 }
@@ -316,12 +325,18 @@ fn detect_mode(config: &Value) -> Mode {
 /// Parse an interval-like option, accepting JSON numbers and numeric strings
 /// (matching `LabelModule::parse_interval`, so `"interval": "5"` behaves like
 /// `"interval": 5` instead of silently degrading to continuous mode).
+/// Upper bound for interval-like options (100 years). `Duration::from_secs_f64`
+/// panics on `inf`, `NaN` or values beyond `u64::MAX` seconds, and a config can
+/// supply any of those via a numeric string.
+const MAX_INTERVAL_SECS: f64 = 100.0 * 365.0 * 24.0 * 60.0 * 60.0;
+
 fn parse_interval_secs(value: &Value) -> Option<f64> {
-    match value {
+    let secs = match value {
         Value::Number(n) => n.as_f64(),
         Value::String(s) => s.trim().parse::<f64>().ok(),
         _ => None,
-    }
+    }?;
+    (secs.is_finite() && secs <= MAX_INTERVAL_SECS).then_some(secs)
 }
 
 fn interval_secs(config: &Value) -> f64 {
@@ -358,7 +373,9 @@ fn shell(command: &str, output_name: &str) -> Command {
     cmd.arg("-c").arg(command).kill_on_drop(true);
     // Run in a fresh process group so a Ctrl-C aimed at the bar's foreground
     // group does not reach the script, and ask the kernel to `SIGTERM` it if
-    // the bar dies (so scripts are not orphaned by an abrupt exit).
+    // the bar dies (so the direct shell is not orphaned by an abrupt exit).
+    // Descendants forked by the shell are not covered when the bar is killed
+    // without `Drop`; the normal teardown kills the whole process group.
     #[cfg(target_os = "linux")]
     unsafe {
         cmd.pre_exec(|| {
@@ -493,12 +510,13 @@ async fn run_continuous(
         Ok(child) => child,
         Err(err) => {
             error!("custom: cannot start `{script_name}`: {err}");
-            let _ = tx
-                .send(Output {
+            publish(
+                tx,
+                Output {
                     exit_code: 1,
                     out: String::new(),
-                })
-                .await;
+                },
+            );
             return;
         }
     };
@@ -513,12 +531,13 @@ async fn run_continuous(
             tokio::select! {
                 line = lines.next_line() => match line {
                     Ok(Some(line)) => {
-                        let _ = tx
-                            .send(Output {
+                        publish(
+                            tx,
+                            Output {
                                 exit_code: 0,
                                 out: line,
-                            })
-                            .await;
+                            },
+                        );
                     }
                     Ok(None) => break,
                     Err(err) => {
@@ -552,12 +571,13 @@ async fn run_continuous(
             // A non-zero exit after a drop is our own `kill_group`, not a crash.
             if code != 0 && !stopped(stop) {
                 error!("custom: `{script_name}` stopped unexpectedly, is it endless?");
-                let _ = tx
-                    .send(Output {
+                publish(
+                    tx,
+                    Output {
                         exit_code: code,
                         out: String::new(),
-                    })
-                    .await;
+                    },
+                );
             }
         }
         Err(err) => warn!("custom: waiting for `{script_name}` failed: {err}"),
@@ -789,6 +809,16 @@ mod tests {
             detect_mode(&json!({"exec": "x", "interval": "junk"})),
             Mode::Continuous
         );
+    }
+
+    #[test]
+    fn rejects_non_finite_and_huge_intervals() {
+        assert_eq!(parse_interval_secs(&json!("inf")), None);
+        assert_eq!(parse_interval_secs(&json!("1e999")), None);
+        assert_eq!(parse_interval_secs(&json!("1e30")), None);
+        assert_eq!(parse_interval_secs(&json!("5")), Some(5.0));
+        // Negative values mean "no periodic refresh", not an error.
+        assert_eq!(parse_interval_secs(&json!(-1)), Some(-1.0));
     }
 
     #[test]
