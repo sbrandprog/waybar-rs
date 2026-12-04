@@ -24,7 +24,7 @@ impl Module for Dummy {
 pub fn register(reg: &mut Registry) {
     reg.register("dummy", |init: &ModuleInit| {
         Ok(Box::new(Dummy {
-            inner: LabelModule::new(&init.kind, &init.id, &init.config),
+            inner: LabelModule::new("dummy", &init.id, &init.config).with_context(&init.name),
         }))
     });
 }
